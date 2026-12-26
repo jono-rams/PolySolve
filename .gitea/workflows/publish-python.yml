@@ -41,7 +41,7 @@ jobs:
         GITHUB_API_URL: ${{ github.api_url }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_SHA: ${{ github.sha }}
-        GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+        GH_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
         GITHUB_MIRROR_REPO: jono-rams/PolySolve
       run: |
         python - <<'PY'
@@ -59,7 +59,7 @@ jobs:
         repo = os.environ["GITHUB_REPOSITORY"]
         sha = os.environ["GITHUB_SHA"]
         gitea_token = os.environ["GITEA_TOKEN"]
-        gh_token = os.environ.get("GITHUB_RELEASE_TOKEN", "").strip()
+        gh_token = os.environ.get("GH_RELEASE_TOKEN", "").strip()
         gh_repo = os.environ.get("GITHUB_MIRROR_REPO", "jono-rams/PolySolve").strip()
 
         with open("pyproject.toml", "rb") as f:
@@ -181,7 +181,7 @@ jobs:
 
         # --- 2. GitHub Release (optional mirror sync) ---
         if not gh_token:
-            print("GITHUB_RELEASE_TOKEN not set; skipping GitHub release.")
+            print("GH_RELEASE_TOKEN not set; skipping GitHub release.")
             raise SystemExit(0)
 
         gh_headers = {
