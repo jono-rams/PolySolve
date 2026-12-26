@@ -70,19 +70,35 @@ jobs:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             return urllib.request.urlopen(req)
 
+        gitea_headers = {
+            "Authorization": f"token {gitea_token}",
+            "Accept": "application/json",
+            "User-Agent": "polysolve-release-bot/1.0",
+        }
+
         # Prefer the merged PR description as release notes; fall back to commit subjects
         notes = ""
         try:
             prs_url = f"{api_url}/repos/{repo}/pulls?state=closed&sort=recentupdate&limit=10"
-            with api_request(
-                "GET",
-                prs_url,
-                {"Authorization": f"token {gitea_token}", "Accept": "application/json"},
-            ) as resp:
-                for pr in json.loads(resp.read().decode("utf-8")):
-                    if pr.get("merge_commit_sha") == sha and (pr.get("body") or "").strip():
+            with api_request("GET", prs_url, gitea_headers) as resp:
+                closed_prs = json.loads(resp.read().decode("utf-8"))
+            for pr in closed_prs:
+                if pr.get("merge_commit_sha") == sha and (pr.get("body") or "").strip():
+                    notes = pr["body"].strip()
+                    print(f"Using release notes from PR #{pr.get('number')}")
+                    break
+            if not notes:
+                for pr in closed_prs:
+                    if not pr.get("merged"):
+                        continue
+                    head_ref = ((pr.get("head") or {}).get("ref") or "").strip()
+                    title = (pr.get("title") or "").strip()
+                    if (
+                        head_ref.lower() == tag.lower()
+                        or title.lower() == tag.lower()
+                    ) and (pr.get("body") or "").strip():
                         notes = pr["body"].strip()
-                        print(f"Using release notes from PR #{pr.get('number')}")
+                        print(f"Using release notes from PR #{pr.get('number')} ({tag})")
                         break
         except Exception as exc:
             print(f"Could not inspect merged PR body ({exc}); falling back to git log.")
@@ -108,10 +124,6 @@ jobs:
         dist_files = sorted(glob.glob("dist/*"))
 
         # --- 1. Gitea Release ---
-        gitea_headers = {
-            "Authorization": f"token {gitea_token}",
-            "Accept": "application/json",
-        }
         gitea_tag_url = f"{api_url}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"
         gitea_exists = False
         try:
