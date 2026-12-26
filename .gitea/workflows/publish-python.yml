@@ -12,6 +12,8 @@ jobs:
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
 
     - name: Set up Python
       uses: actions/setup-python@v5
@@ -32,3 +34,171 @@ jobs:
         TWINE_PASSWORD: ${{ secrets.PYPI_API_KEY }}
       run: |
         twine upload --skip-existing dist/*
+
+    - name: Create Gitea & GitHub Releases
+      env:
+        GITEA_TOKEN: ${{ github.token }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SHA: ${{ github.sha }}
+        GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+        GITHUB_MIRROR_REPO: jono-rams/PolySolve
+      run: |
+        python - <<'PY'
+        import glob
+        import json
+        import mimetypes
+        import os
+        import subprocess
+        import tomllib
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        api_url = os.environ["GITHUB_API_URL"].rstrip("/")
+        repo = os.environ["GITHUB_REPOSITORY"]
+        sha = os.environ["GITHUB_SHA"]
+        gitea_token = os.environ["GITEA_TOKEN"]
+        gh_token = os.environ.get("GITHUB_RELEASE_TOKEN", "").strip()
+        gh_repo = os.environ.get("GITHUB_MIRROR_REPO", "jono-rams/PolySolve").strip()
+
+        with open("pyproject.toml", "rb") as f:
+            version = tomllib.load(f)["project"]["version"]
+        tag = f"v{version}"
+
+        def api_request(method, url, headers, data=None):
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            return urllib.request.urlopen(req)
+
+        # Collect commit subjects since the previous tag
+        prev_tag = subprocess.run(
+            ["git", "describe", "--tags", "--abbrev=0", f"{sha}^"],
+            capture_output=True,
+            text=True,
+        )
+        if prev_tag.returncode == 0 and prev_tag.stdout.strip():
+            log_range = f"{prev_tag.stdout.strip()}..{sha}"
+            notes = subprocess.check_output(
+                ["git", "log", "--pretty=format:- %s", log_range],
+                text=True,
+            ).strip()
+        else:
+            notes = subprocess.check_output(
+                ["git", "log", "-1", "--pretty=format:- %s", sha],
+                text=True,
+            ).strip()
+        release_body = notes or f"Release {tag}"
+        dist_files = sorted(glob.glob("dist/*"))
+
+        # --- 1. Gitea Release ---
+        gitea_headers = {
+            "Authorization": f"token {gitea_token}",
+            "Accept": "application/json",
+        }
+        gitea_tag_url = f"{api_url}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"
+        gitea_exists = False
+        try:
+            with api_request("GET", gitea_tag_url, gitea_headers):
+                print(f"Gitea release {tag} already exists. Skipping.")
+                gitea_exists = True
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+
+        if not gitea_exists:
+            payload = json.dumps({
+                "tag_name": tag,
+                "name": tag,
+                "target_commitish": sha,
+                "body": release_body,
+                "draft": False,
+                "prerelease": False,
+            }).encode("utf-8")
+            with api_request(
+                "POST",
+                f"{api_url}/repos/{repo}/releases",
+                {**gitea_headers, "Content-Type": "application/json"},
+                data=payload,
+            ) as resp:
+                release = json.loads(resp.read().decode("utf-8"))
+            release_id = release["id"]
+            print(f"Created Gitea release {tag} (id={release_id})")
+
+            for path in dist_files:
+                filename = os.path.basename(path)
+                mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+                boundary = "----PolySolveReleaseBoundary"
+                with open(path, "rb") as fh:
+                    file_bytes = fh.read()
+                multipart = (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="attachment"; filename="{filename}"\r\n'
+                    f"Content-Type: {mime}\r\n\r\n"
+                ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                asset_url = (
+                    f"{api_url}/repos/{repo}/releases/{release_id}/assets"
+                    f"?name={urllib.parse.quote(filename)}"
+                )
+                with api_request(
+                    "POST",
+                    asset_url,
+                    {
+                        **gitea_headers,
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    },
+                    data=multipart,
+                ):
+                    print(f"Uploaded Gitea asset {filename}")
+
+        # --- 2. GitHub Release (optional mirror sync) ---
+        if not gh_token:
+            print("GITHUB_RELEASE_TOKEN not set; skipping GitHub release.")
+            raise SystemExit(0)
+
+        gh_headers = {
+            "Authorization": f"Bearer {gh_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "polysolve-release-bot",
+        }
+        gh_tag_url = f"https://api.github.com/repos/{gh_repo}/releases/tags/{urllib.parse.quote(tag)}"
+        try:
+            with api_request("GET", gh_tag_url, gh_headers):
+                print(f"GitHub release {tag} already exists. Skipping.")
+                raise SystemExit(0)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+
+        gh_payload = json.dumps({
+            "tag_name": tag,
+            "name": tag,
+            "target_commitish": sha,
+            "body": release_body,
+            "draft": False,
+            "prerelease": False,
+        }).encode("utf-8")
+        with api_request(
+            "POST",
+            f"https://api.github.com/repos/{gh_repo}/releases",
+            {**gh_headers, "Content-Type": "application/json"},
+            data=gh_payload,
+        ) as resp:
+            gh_release = json.loads(resp.read().decode("utf-8"))
+        upload_base = gh_release["upload_url"].split("{")[0]
+        print(f"Created GitHub release {tag} on {gh_repo}")
+
+        for path in dist_files:
+            filename = os.path.basename(path)
+            mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            with open(path, "rb") as fh:
+                file_bytes = fh.read()
+            asset_url = f"{upload_base}?name={urllib.parse.quote(filename)}"
+            with api_request(
+                "POST",
+                asset_url,
+                {**gh_headers, "Content-Type": mime},
+                data=file_bytes,
+            ):
+                print(f"Uploaded GitHub asset {filename}")
+        PY
