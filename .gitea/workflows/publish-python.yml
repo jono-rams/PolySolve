@@ -70,23 +70,40 @@ jobs:
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             return urllib.request.urlopen(req)
 
-        # Collect commit subjects since the previous tag
-        prev_tag = subprocess.run(
-            ["git", "describe", "--tags", "--abbrev=0", f"{sha}^"],
-            capture_output=True,
-            text=True,
-        )
-        if prev_tag.returncode == 0 and prev_tag.stdout.strip():
-            log_range = f"{prev_tag.stdout.strip()}..{sha}"
-            notes = subprocess.check_output(
-                ["git", "log", "--pretty=format:- %s", log_range],
+        # Prefer the merged PR description as release notes; fall back to commit subjects
+        notes = ""
+        try:
+            prs_url = f"{api_url}/repos/{repo}/pulls?state=closed&sort=recentupdate&limit=10"
+            with api_request(
+                "GET",
+                prs_url,
+                {"Authorization": f"token {gitea_token}", "Accept": "application/json"},
+            ) as resp:
+                for pr in json.loads(resp.read().decode("utf-8")):
+                    if pr.get("merge_commit_sha") == sha and (pr.get("body") or "").strip():
+                        notes = pr["body"].strip()
+                        print(f"Using release notes from PR #{pr.get('number')}")
+                        break
+        except Exception as exc:
+            print(f"Could not inspect merged PR body ({exc}); falling back to git log.")
+
+        if not notes:
+            prev_tag = subprocess.run(
+                ["git", "describe", "--tags", "--abbrev=0", f"{sha}^"],
+                capture_output=True,
                 text=True,
-            ).strip()
-        else:
-            notes = subprocess.check_output(
-                ["git", "log", "-1", "--pretty=format:- %s", sha],
-                text=True,
-            ).strip()
+            )
+            if prev_tag.returncode == 0 and prev_tag.stdout.strip():
+                log_range = f"{prev_tag.stdout.strip()}..{sha}"
+                notes = subprocess.check_output(
+                    ["git", "log", "--pretty=format:- %s", log_range],
+                    text=True,
+                ).strip()
+            else:
+                notes = subprocess.check_output(
+                    ["git", "log", "-1", "--pretty=format:- %s", sha],
+                    text=True,
+                ).strip()
         release_body = notes or f"Release {tag}"
         dist_files = sorted(glob.glob("dist/*"))
 
