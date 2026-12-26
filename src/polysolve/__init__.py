@@ -211,7 +211,12 @@ extern "C" __global__ void fitness_kernel_complex_shared(
 }
 """
 
-@numba.jit(nopython=True, fastmath=True, parallel=True, cache=True)
+@numba.jit(
+    nopython=True,
+    fastmath={'nsz', 'arcp', 'contract', 'afn', 'reassoc'},
+    parallel=True,
+    cache=True,
+)
 def _calculate_ranks_numba(solutions, coefficients, y_val, ranks):
     """
     A Numba-jitted, parallel function to calculate fitness.
@@ -231,10 +236,18 @@ def _calculate_ranks_numba(solutions, coefficients, y_val, ranks):
             
         ans -= y_val
             
-        ranks[idx] = 1.0 / (abs(ans) + 1e-15)
+        if math.isinf(ans) or math.isnan(ans):
+            ranks[idx] = 0.0
+        else:
+            ranks[idx] = 1.0 / (abs(ans) + 1e-15)
 
 
-@numba.jit(nopython=True, fastmath=True, parallel=True, cache=True)
+@numba.jit(
+    nopython=True,
+    fastmath={'nsz', 'arcp', 'contract', 'afn', 'reassoc'},
+    parallel=True,
+    cache=True,
+)
 def _calculate_ranks_complex_numba(solutions, coefficients, y_val, ranks):
     """
     Parallel fitness calculation for Complex numbers on CPU.
@@ -257,9 +270,19 @@ def _calculate_ranks_complex_numba(solutions, coefficients, y_val, ranks):
 
         # Calculate rank based on Modulus (Magnitude)
         # abs(z) for a complex number returns sqrt(a^2 + b^2)
-        modulus = abs(ans)
-
-        ranks[idx] = 1.0 / (modulus + 1e-15)
+        if (
+            math.isinf(ans.real)
+            or math.isinf(ans.imag)
+            or math.isnan(ans.real)
+            or math.isnan(ans.imag)
+        ):
+            ranks[idx] = 0.0
+        else:
+            modulus = abs(ans)
+            if math.isinf(modulus) or math.isnan(modulus):
+                ranks[idx] = 0.0
+            else:
+                ranks[idx] = 1.0 / (modulus + 1e-15)
 
 
 @dataclass
@@ -540,7 +563,7 @@ class Function:
         integ_poly = self.poly_obj.integ(m=1, k=[constant_of_integration])
         new_coeffs = integ_poly.coef[::-1].tolist()
     
-        integral_func = Function(self._largest_exponent + 1)
+        integral_func = Function(len(new_coeffs) - 1)
         integral_func.set_coeffs(new_coeffs)
         return integral_func
 
@@ -845,7 +868,7 @@ class Function:
         rounded_real = np.round(high_quality_solutions.real, options.root_precision)
         rounded_imag = np.round(high_quality_solutions.imag, options.root_precision)
         
-        return np.unique(rounded_real + 1j * rounded_imag)
+        return np.sort(np.unique(rounded_real + 1j * rounded_imag))
 
 
     def _solve_x_cuda(self, y_val: float, options: GA_Options) -> np.ndarray:
@@ -1209,7 +1232,7 @@ class Function:
         new_coefficients = self.coefficients * scalar
         new_coefficients = self._strip_leading_zeros(new_coefficients)
     
-        result_func = Function(self._largest_exponent)
+        result_func = Function(len(new_coefficients) - 1)
         result_func.set_coeffs(new_coefficients.tolist())
         return result_func
 
@@ -1226,8 +1249,8 @@ class Function:
         return result_func
         
     def __mul__(self, other: Union['Function', int, float, complex]) -> 'Function':
-        """Multiplies the function by a scalar constant."""
-        if isinstance(other, (int, float)):
+        """Multiplies the function by a scalar (int, float, complex) or another Function."""
+        if isinstance(other, (int, float, complex)):
             return self._multiply_by_scalar(other)
         elif isinstance(other, self.__class__):
             return self._multiply_by_function(other)
@@ -1246,6 +1269,7 @@ class Function:
     
         if isinstance(other, (int, float, complex)):
             if other == 0:
+                self._largest_exponent = 0
                 self.set_coeffs([0])
             else:
                 # Update the underlying poly_obj, then sync the legacy array
