@@ -60,8 +60,10 @@ def solve_x_numpy(
     min_r = -bound
     max_r = bound
 
+    rng = np.random.default_rng(options.seed)
+
     # Create initial random solutions
-    src_solutions = np.random.uniform(min_r, max_r, data_size)
+    src_solutions = rng.uniform(min_r, max_r, data_size)
     dst_solutions = np.empty(data_size, dtype=np.float64)
 
     # Pre-allocate ranks array
@@ -88,8 +90,8 @@ def solve_x_numpy(
 
         # 2. Crossover: Breed two parents to create a child
         # Select from the fitter PARENT POOL
-        parents1 = src_solutions[np.random.choice(parent_pool_indices, crossover_size)]
-        parents2 = src_solutions[np.random.choice(parent_pool_indices, crossover_size)]
+        parents1 = src_solutions[rng.choice(parent_pool_indices, crossover_size)]
+        parents2 = src_solutions[rng.choice(parent_pool_indices, crossover_size)]
 
         # Blend Crossover (BLX-alpha)
         alpha = options.blend_alpha
@@ -106,18 +108,18 @@ def solve_x_numpy(
         new_max = p_max + (alpha * parent_range)
 
         # Create a new random child within the expanded range
-        dst_solutions[idx_elite_end:idx_cross_end] = np.random.uniform(new_min, new_max)
+        dst_solutions[idx_elite_end:idx_cross_end] = rng.uniform(new_min, new_max)
 
         # 3. Mutation:
         # Select from the full list (indices 0 to data_size-1)
-        mutation_candidates = src_solutions[np.random.randint(0, data_size, mutation_size)]
+        mutation_candidates = src_solutions[rng.integers(0, data_size, mutation_size)]
 
         # Use mutation_strength
-        noise = np.random.normal(0, options.mutation_strength, mutation_size)
+        noise = rng.normal(0, options.mutation_strength, mutation_size)
         dst_solutions[idx_cross_end:idx_mut_end] = mutation_candidates * (1.0 + noise)
 
         # 4. New Randoms: Add new blood to prevent getting stuck
-        dst_solutions[idx_mut_end:] = np.random.uniform(min_r, max_r, random_size)
+        dst_solutions[idx_mut_end:] = rng.uniform(min_r, max_r, random_size)
 
         # Assemble the new generation
         src_solutions, dst_solutions = dst_solutions, src_solutions
@@ -171,9 +173,11 @@ def solve_complex_numpy(
     min_r = -bound
     max_r = bound
 
+    rng = np.random.default_rng(options.seed)
+
     # 3. Initialize Population (Complex128)
-    real_part = np.random.uniform(min_r, max_r, data_size)
-    imag_part = np.random.uniform(min_r, max_r, data_size)
+    real_part = rng.uniform(min_r, max_r, data_size)
+    imag_part = rng.uniform(min_r, max_r, data_size)
     src_solutions = real_part + 1j * imag_part
 
     dst_solutions = np.empty(data_size, dtype=np.complex128)
@@ -203,8 +207,8 @@ def solve_complex_numpy(
 
         # 2. Crossover: Breed two parents to create a child
         # Select from the fitter PARENT POOL
-        p1 = src_solutions[np.random.choice(parent_pool_indices, crossover_size)]
-        p2 = src_solutions[np.random.choice(parent_pool_indices, crossover_size)]
+        p1 = src_solutions[rng.choice(parent_pool_indices, crossover_size)]
+        p2 = src_solutions[rng.choice(parent_pool_indices, crossover_size)]
 
         # Calculate difference vectors
         diff_real = p2.real - p1.real
@@ -214,8 +218,8 @@ def solve_complex_numpy(
 
         # Generate independant weights for Real and Imaginary parts
         # This creates a 2D search area instead of a 1D
-        u_real = np.random.uniform(-alpha, 1.0 + alpha, crossover_size)
-        u_imag = np.random.uniform(-alpha, 1.0 + alpha, crossover_size)
+        u_real = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
+        u_imag = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
 
         child_real = p1.real + (u_real * diff_real)
         child_imag = p1.imag + (u_imag * diff_imag)
@@ -224,18 +228,18 @@ def solve_complex_numpy(
 
         # 3. Mutation:
         # Select from the full list (indices 0 to data_size-1)
-        mut_candidates = src_solutions[np.random.randint(0, data_size, mutation_size)]
+        mut_candidates = src_solutions[rng.integers(0, data_size, mutation_size)]
 
-        noise_real = np.random.normal(0, options.mutation_strength, mutation_size)
-        noise_imag = np.random.normal(0, options.mutation_strength, mutation_size)
+        noise_real = rng.normal(0, options.mutation_strength, mutation_size)
+        noise_imag = rng.normal(0, options.mutation_strength, mutation_size)
 
         dst_solutions[idx_cross_end:idx_mut_end] = (
             mut_candidates.real * (1.0 + noise_real)
         ) + 1j * (mut_candidates.imag * (1.0 + noise_imag))
 
         # 4. New Randoms: Add new blood to prevent getting stuck
-        rand_real = np.random.uniform(min_r, max_r, random_size)
-        rand_imag = np.random.uniform(min_r, max_r, random_size)
+        rand_real = rng.uniform(min_r, max_r, random_size)
+        rand_imag = rng.uniform(min_r, max_r, random_size)
         dst_solutions[idx_mut_end:] = rand_real + 1j * rand_imag
 
         # Assemble the new generation
@@ -275,8 +279,14 @@ def solve_x_cuda(
     min_r = -bound
     max_r = bound
 
+    rng = (
+        cupy.random.RandomState(options.seed)
+        if options.seed is not None
+        else cupy.random
+    )
+
     # Create initial random solutions on the GPU
-    d_src_solutions = cupy.random.uniform(
+    d_src_solutions = rng.uniform(
         min_r, max_r, data_size, dtype=cupy.float64
     )
 
@@ -342,8 +352,8 @@ def solve_x_cuda(
         # 2. Crossover
         parent_pool_size = int(data_size * options.selection_percentile)
         # Select from the fitter PARENT POOL
-        p1_indices = cupy.random.randint(0, parent_pool_size, crossover_size)
-        p2_indices = cupy.random.randint(0, parent_pool_size, crossover_size)
+        p1_indices = rng.randint(0, parent_pool_size, crossover_size)
+        p2_indices = rng.randint(0, parent_pool_size, crossover_size)
         # Get parents directly from the sorted solutions array using the pool-sized indices
         d_p1 = d_sorted_src_solutions[p1_indices]
         d_p2 = d_sorted_src_solutions[p2_indices]
@@ -352,21 +362,21 @@ def solve_x_cuda(
         alpha = options.blend_alpha
 
         diff = d_p2 - d_p1
-        u = cupy.random.uniform(-alpha, 1.0 + alpha, crossover_size)
+        u = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
 
         d_dst_solutions[idx_elite_end:idx_cross_end] = d_p1 + (u * diff)
 
         # 3. Mutation
         # Select from the full list (indices 0 to data_size-1)
-        mutation_indices = cupy.random.randint(0, data_size, mutation_size)
+        mutation_indices = rng.randint(0, data_size, mutation_size)
         d_mutation_candidates = d_sorted_src_solutions[mutation_indices]
 
         # Use mutation_strength
-        noise = cupy.random.normal(0, options.mutation_strength, mutation_size)
+        noise = rng.normal(0, options.mutation_strength, mutation_size)
         d_dst_solutions[idx_cross_end:idx_mut_end] = d_mutation_candidates * (1.0 + noise)
 
         # 4. New Randoms
-        d_dst_solutions[idx_mut_end:] = cupy.random.uniform(
+        d_dst_solutions[idx_mut_end:] = rng.uniform(
             min_r, max_r, random_size, dtype=cupy.float64
         )
 
@@ -433,8 +443,14 @@ def solve_complex_cuda(
     min_r = -bound
     max_r = bound
 
-    real_part = cupy.random.uniform(min_r, max_r, data_size, dtype=cupy.float64)
-    imag_part = cupy.random.uniform(min_r, max_r, data_size, dtype=cupy.float64)
+    rng = (
+        cupy.random.RandomState(options.seed)
+        if options.seed is not None
+        else cupy.random
+    )
+
+    real_part = rng.uniform(min_r, max_r, data_size, dtype=cupy.float64)
+    imag_part = rng.uniform(min_r, max_r, data_size, dtype=cupy.float64)
     d_src_solutions = real_part + 1j * imag_part
 
     d_dst_solutions = cupy.empty(data_size, dtype=cupy.complex128)
@@ -509,8 +525,8 @@ def solve_complex_cuda(
         parent_pool_size = int(data_size * options.selection_percentile)
 
         #    Randomly pair parents
-        p1_indices = cupy.random.randint(0, parent_pool_size, crossover_size)
-        p2_indices = cupy.random.randint(0, parent_pool_size, crossover_size)
+        p1_indices = rng.randint(0, parent_pool_size, crossover_size)
+        p2_indices = rng.randint(0, parent_pool_size, crossover_size)
 
         p1 = d_sorted_src_solutions[p1_indices]
         p2 = d_sorted_src_solutions[p2_indices]
@@ -523,8 +539,8 @@ def solve_complex_cuda(
 
         # Generate independant weights for Real and Imaginary parts
         # This creates a 2D search area instead of a 1D
-        u_real = cupy.random.uniform(-alpha, 1.0 + alpha, crossover_size)
-        u_imag = cupy.random.uniform(-alpha, 1.0 + alpha, crossover_size)
+        u_real = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
+        u_imag = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
 
         child_real = p1.real + (u_real * diff_real)
         child_imag = p1.imag + (u_imag * diff_imag)
@@ -534,13 +550,13 @@ def solve_complex_cuda(
 
         # 3. Mutation: Perturb existing solutions
         #    Pick random candidates from the full population
-        mut_indices = cupy.random.randint(0, data_size, mutation_size)
+        mut_indices = rng.randint(0, data_size, mutation_size)
         mut_candidates = d_sorted_src_solutions[mut_indices]
 
         #    Generate Independent Scaling Factors for Real and Imaginary parts
         #    Range: [1 - strength, 1 + strength]
-        noise_real = cupy.random.normal(0, options.mutation_strength, mutation_size)
-        noise_imag = cupy.random.normal(0, options.mutation_strength, mutation_size)
+        noise_real = rng.normal(0, options.mutation_strength, mutation_size)
+        noise_imag = rng.normal(0, options.mutation_strength, mutation_size)
 
         #    Apply Mutation: Scale Real/Imag independently to allow "rotation" off the line
         d_dst_solutions[idx_cross_end:idx_mut_end] = (
@@ -548,8 +564,8 @@ def solve_complex_cuda(
         ) + 1j * (mut_candidates.imag * (1.0 + noise_imag))
 
         # 4. Random Injection: Fresh genetic material
-        rand_real = cupy.random.uniform(min_r, max_r, random_size, dtype=cupy.float64)
-        rand_imag = cupy.random.uniform(min_r, max_r, random_size, dtype=cupy.float64)
+        rand_real = rng.uniform(min_r, max_r, random_size, dtype=cupy.float64)
+        rand_imag = rng.uniform(min_r, max_r, random_size, dtype=cupy.float64)
         d_dst_solutions[idx_mut_end:] = rand_real + 1j * rand_imag
 
         d_src_solutions, d_dst_solutions = d_dst_solutions, d_src_solutions

@@ -295,7 +295,7 @@ class Function:
             warnings.warn(
                 "use_cuda=True was specified, but CuPy is not installed. "
                 "Falling back to NumPy (CPU). For GPU acceleration, "
-                "install with 'pip install polysolve[cuda]'.",
+                "install with 'pip install polysolve[cuda12]'.",
                 UserWarning,
             )
 

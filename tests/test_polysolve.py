@@ -529,3 +529,60 @@ def test_cuda_fallback_when_cupy_unavailable(
 
     assert calls == ["real", "complex"]
 
+
+# --- Optional Deterministic Seeding Tests ---
+
+
+def test_ga_options_seed_default_and_validation() -> None:
+    """Tests that GA_Options.seed defaults to None and validates integer bounds."""
+    assert GA_Options().seed is None
+    assert GA_Options(seed=0).seed == 0
+    assert GA_Options(seed=42).seed == 42
+
+    for bad_seed in (-1, True, 1.5, "42"):
+        with pytest.raises(ValueError, match="non-negative integer or None"):
+            GA_Options(seed=bad_seed)  # type: ignore[arg-type]
+
+
+def test_ga_seed_reproducibility_numpy(
+    quadratic_func: Function, complex_func: Function
+) -> None:
+    """Tests deterministic CPU root-finding when GA_Options.seed is specified."""
+    ga_opts = GA_Options(
+        num_of_generations=25, data_size=20000, root_precision=2, seed=42
+    )
+
+    real_r1 = quadratic_func.get_real_roots(ga_opts, use_cuda=False)
+    real_r2 = quadratic_func.get_real_roots(ga_opts, use_cuda=False)
+    assert real_r1.size == 2
+    assert np.array_equal(real_r1, real_r2)
+    npt.assert_allclose(real_r1, np.array([-1.0, 2.5]), atol=1e-2)
+
+    comp_r1 = complex_func.get_roots(ga_opts, use_cuda=False)
+    comp_r2 = complex_func.get_roots(ga_opts, use_cuda=False)
+    assert comp_r1.size == 2
+    assert np.array_equal(comp_r1, comp_r2)
+    npt.assert_allclose(comp_r1, np.array([-1.0 - 1.0j, -1.0 + 1.0j]), atol=1e-2)
+
+
+@pytest.mark.skipif(not _CUPY_AVAILABLE, reason="CuPy is not installed, skipping CUDA test.")
+def test_ga_seed_reproducibility_cuda(
+    quadratic_func: Function, complex_func: Function
+) -> None:
+    """Tests deterministic CUDA root-finding when GA_Options.seed is specified."""
+    ga_opts = GA_Options(
+        num_of_generations=25, data_size=20000, root_precision=2, seed=42
+    )
+
+    real_r1 = quadratic_func.get_real_roots(ga_opts, use_cuda=True)
+    real_r2 = quadratic_func.get_real_roots(ga_opts, use_cuda=True)
+    assert real_r1.size == 2
+    assert np.array_equal(real_r1, real_r2)
+    npt.assert_allclose(real_r1, np.array([-1.0, 2.5]), atol=1e-2)
+
+    comp_r1 = complex_func.get_roots(ga_opts, use_cuda=True)
+    comp_r2 = complex_func.get_roots(ga_opts, use_cuda=True)
+    assert comp_r1.size == 2
+    assert np.array_equal(comp_r1, comp_r2)
+    npt.assert_allclose(comp_r1, np.array([-1.0 - 1.0j, -1.0 + 1.0j]), atol=1e-2)
+

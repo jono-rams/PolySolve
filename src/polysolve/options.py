@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Optional
 import warnings
 
 
@@ -43,6 +44,9 @@ class GA_Options:
                               (e.g., 7) is more precise but may return
                               multiple near-identical roots. Default: 5
         find_complex (bool): Whether to find complex roots as well. Default: True
+        seed (Optional[int]): Optional non-negative integer seed for
+                              reproducible genetic algorithm runs. When None
+                              (default), fresh unseeded randomness is used.
     """
 
     min_range: float = 0.0  # Returned for backwards compatibility even though it's no longer used
@@ -57,6 +61,7 @@ class GA_Options:
     blend_alpha: float = 0.5
     root_precision: int = 5
     find_complex: bool = True
+    seed: Optional[int] = None
 
     def __post_init__(self) -> None:
         """Validates the GA options after initialization."""
@@ -91,3 +96,12 @@ class GA_Options:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        if self.seed is not None:
+            if (
+                isinstance(self.seed, bool)
+                or not isinstance(self.seed, int)
+                or self.seed < 0
+            ):
+                raise ValueError(
+                    f"seed must be a non-negative integer or None, but got {self.seed!r}"
+                )

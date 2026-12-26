@@ -137,11 +137,14 @@ ga_robust_search = GA_Options(
     blend_alpha=0.75,
 
     # Enable complex root finding (default is True)
-    find_complex=True
+    find_complex=True,
+
+    # Optional RNG seed for reproducible runs (default is None / unseeded)
+    seed=None
 )
 
 # Pass the custom options to the solver
-roots = f1.get_real_roots(ga_accurate)
+roots = f1.get_real_roots(ga_robust_search)
 ```
 
 For a full breakdown of all parameters, including crossover_ratio, mutation_strength, and more, please see [the full GA_Options API Documentation](https://polysolve.jono-rams.work/docs/ga-options-api).
