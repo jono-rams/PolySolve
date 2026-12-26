@@ -1,0 +1,76 @@
+import math
+import numba
+
+
+@numba.jit(
+    nopython=True,
+    fastmath={'nsz', 'arcp', 'contract', 'afn', 'reassoc'},
+    parallel=True,
+    cache=True,
+)
+def _calculate_ranks_numba(solutions, coefficients, y_val, ranks):
+    """
+    A Numba-jitted, parallel function to calculate fitness.
+    This replaces np.polyval and the rank calculation.
+    """
+    num_coefficients = coefficients.shape[0]
+    data_size = solutions.shape[0]
+
+    # This prange will be run in parallel on all your CPU cores
+    for idx in numba.prange(data_size):
+        x_val = solutions[idx]
+
+        # Horner's method (same as np.polyval)
+        ans = coefficients[0]
+        for i in range(1, num_coefficients):
+            ans = ans * x_val + coefficients[i]
+
+        ans -= y_val
+
+        if math.isinf(ans) or math.isnan(ans):
+            ranks[idx] = 0.0
+        else:
+            ranks[idx] = 1.0 / (abs(ans) + 1e-15)
+
+
+@numba.jit(
+    nopython=True,
+    fastmath={'nsz', 'arcp', 'contract', 'afn', 'reassoc'},
+    parallel=True,
+    cache=True,
+)
+def _calculate_ranks_complex_numba(solutions, coefficients, y_val, ranks):
+    """
+    Parallel fitness calculation for Complex numbers on CPU.
+    Solutions and Coefficients must be of type complex128.
+    """
+    num_coefficients = coefficients.shape[0]
+    data_size = solutions.shape[0]
+
+    for idx in numba.prange(data_size):
+        x_val = solutions[idx]
+
+        # Initialize with the leading coefficient
+        ans = coefficients[0]
+
+        # Horner's Method
+        for i in range(1, num_coefficients):
+            ans = ans * x_val + coefficients[i]
+
+        ans -= y_val
+
+        # Calculate rank based on Modulus (Magnitude)
+        # abs(z) for a complex number returns sqrt(a^2 + b^2)
+        if (
+            math.isinf(ans.real)
+            or math.isinf(ans.imag)
+            or math.isnan(ans.real)
+            or math.isnan(ans.imag)
+        ):
+            ranks[idx] = 0.0
+        else:
+            modulus = abs(ans)
+            if math.isinf(modulus) or math.isnan(modulus):
+                ranks[idx] = 0.0
+            else:
+                ranks[idx] = 1.0 / (modulus + 1e-15)
