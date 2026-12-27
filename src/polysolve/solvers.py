@@ -553,6 +553,87 @@ def _cluster_roots(
     return np.sort(result)
 
 
+def _snap_real_roots_newton(
+    real_cands: np.ndarray,
+    norm_coeffs: np.ndarray,
+    norm_y: Union[float, complex],
+    shifted_coeffs: np.ndarray,
+    max_iter: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Applies a 1-to-1 damped real-line Newton (or Gauss-Newton for complex
+    coefficients) snap without duplicating candidates. Accepts an update only
+    when finite and strictly improving Bini relative backward error.
+    """
+    best_x = real_cands.astype(np.float64, copy=True)
+    if best_x.size == 0:
+        return best_x, np.array([], dtype=np.float64)
+
+    best_berr = _relative_backward_error(shifted_coeffs, best_x)
+    is_complex_coeffs = bool(np.iscomplexobj(norm_coeffs))
+    if is_complex_coeffs:
+        coeffs_eval = norm_coeffs.astype(np.complex128, copy=False)
+        y_eval: Union[float, complex] = complex(norm_y)
+    else:
+        coeffs_eval = norm_coeffs.astype(np.float64, copy=False)
+        y_eval = float(norm_y)
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for _ in range(max_iter):
+            q, dq = _eval_poly_and_deriv(coeffs_eval, y_eval, best_x)
+            abs_dq = np.abs(dq)
+            valid = (
+                np.isfinite(best_x)
+                & np.isfinite(q)
+                & np.isfinite(abs_dq)
+                & (abs_dq > 1e-300)
+            )
+            if not np.any(valid):
+                break
+
+            idx = np.flatnonzero(valid)
+            qi = q[idx]
+            dqi = dq[idx]
+            if is_complex_coeffs:
+                abs_dqi = np.abs(dqi)
+                step = (np.conj(dqi) * qi).real / (abs_dqi * abs_dqi)
+            else:
+                step = qi / dqi
+
+            valid_step = np.isfinite(step) & (np.abs(step) > 0.0)
+            if not np.any(valid_step):
+                break
+
+            idx = idx[valid_step]
+            step = step[valid_step]
+            improved_any = False
+
+            for scale in (1.0, 0.5):
+                cand_x = best_x[idx] - scale * step
+                cand_berr = _relative_backward_error(shifted_coeffs, cand_x)
+                better = (
+                    np.isfinite(cand_x)
+                    & np.isfinite(cand_berr)
+                    & (cand_berr < best_berr[idx])
+                )
+                if np.any(better):
+                    imp_idx = idx[better]
+                    best_x[imp_idx] = cand_x[better]
+                    best_berr[imp_idx] = cand_berr[better]
+                    improved_any = True
+                    # Do not re-test damped step for entries that already improved
+                    still = ~better
+                    if not np.any(still):
+                        break
+                    idx = idx[still]
+                    step = step[still]
+
+            if not improved_any:
+                break
+
+    return best_x, best_berr
+
+
 def _finalize_roots(
     candidates: np.ndarray,
     ranks: np.ndarray,
@@ -634,36 +715,23 @@ def _finalize_roots(
             return np.array([], dtype=np.float64)
 
         real_cands = near_real.real.astype(np.float64, copy=False)
-        raw_berr = _relative_backward_error(shifted_coeffs, real_cands)
-        snapped = _polish_roots_newton(
-            real_cands, norm_coeffs, norm_y, is_complex=False, bound=bound
+        best_real, best_berr = _snap_real_roots_newton(
+            real_cands, norm_coeffs, norm_y, shifted_coeffs
         )
-        # Merge raw real_cands and snapped candidates, preferring snapped only
-        # when finite and not worse than raw (guards high-degree Horner overflow).
-        if snapped.size > 0:
-            snapped_berr = _relative_backward_error(shifted_coeffs, snapped)
-            good_snapped = np.isfinite(snapped) & np.isfinite(snapped_berr)
-            combined_cands = np.concatenate((real_cands, snapped[good_snapped]))
-            combined_berr = np.concatenate(
-                (raw_berr, snapped_berr[good_snapped])
-            )
-        else:
-            combined_cands = real_cands
-            combined_berr = raw_berr
 
         berr_tol = max(10.0 ** (-(options.root_precision + 1)), 1e-11)
         mask = (
-            np.isfinite(combined_cands)
-            & np.isfinite(combined_berr)
-            & (combined_berr < berr_tol)
+            np.isfinite(best_real)
+            & np.isfinite(best_berr)
+            & (best_berr < berr_tol)
         )
         if not np.any(mask):
             return np.array([], dtype=np.float64)
 
-        deriv_mags = _eval_deriv_mag_safe(shifted_coeffs, combined_cands[mask])
+        deriv_mags = _eval_deriv_mag_safe(shifted_coeffs, best_real[mask])
         return _cluster_roots(
-            combined_cands[mask],
-            combined_berr[mask],
+            best_real[mask],
+            best_berr[mask],
             deriv_mags,
             options.root_precision,
             is_complex=False,

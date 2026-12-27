@@ -1178,6 +1178,29 @@ def test_high_degree_get_real_roots_full_recall(use_cuda: bool) -> None:
     assert mixed_roots.size == 2
     npt.assert_allclose(mixed_roots, np.array([-2.0, 1.0]), atol=1e-6)
 
+    # Regression: root_precision=12 must not duplicate roots via snap concatenation
+    hp_opts = GA_Options(
+        num_of_generations=15,
+        data_size=5000,
+        root_precision=12,
+        find_complex=False,
+        polish=True,
+        seed=42,
+    )
+    wilk_hp = wilk_poly.get_real_roots(hp_opts, use_cuda=use_cuda)
+    assert wilk_hp.size == 15
+    npt.assert_allclose(wilk_hp, wilk_expected, atol=1e-4)
+
+    from numpy.polynomial.chebyshev import Chebyshev
+
+    cheb20_expected = np.sort(np.cos((2 * np.arange(1, 21) - 1) * np.pi / 40.0))
+    cheb20_coeffs = Chebyshev.basis(20).convert(kind=np.polynomial.Polynomial).coef[::-1]
+    cheb20_roots = Function.from_coefficients(cheb20_coeffs).get_real_roots(
+        hp_opts, use_cuda=use_cuda
+    )
+    assert cheb20_roots.size == 20
+    npt.assert_allclose(cheb20_roots, cheb20_expected, atol=1e-9)
+
 
 @pytest.mark.parametrize(
     "use_cuda",
