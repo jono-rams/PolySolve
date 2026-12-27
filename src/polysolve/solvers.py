@@ -110,6 +110,261 @@ def _deduplicate_seeds(
     return finite_seeds[unique_idx]
 
 
+def _eval_newton_step_safe(coeffs: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """
+    Computes P(z) / P'(z) without overflow for arbitrary polynomial degree
+    using the reciprocal polynomial Q(w) = w^n P(1/w) whenever |z| > 1.
+    """
+    n = len(coeffs) - 1
+    z_arr = np.asarray(z, dtype=np.complex128)
+    ratio = np.zeros_like(z_arr)
+    if n <= 0 or z_arr.size == 0:
+        return ratio
+
+    abs_z = np.abs(z_arr)
+    small = abs_z <= 1.0
+    if np.any(small):
+        zs = z_arr[small]
+        p = np.full(zs.shape, coeffs[0], dtype=np.complex128)
+        dp = np.zeros(zs.shape, dtype=np.complex128)
+        for ck in coeffs[1:]:
+            dp = dp * zs + p
+            p = p * zs + ck
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            abs_dp = np.abs(dp)
+            ratio[small] = np.where(
+                np.isfinite(abs_dp) & (abs_dp > 1e-300), p / dp, 0.0
+            )
+
+    large = ~small
+    if np.any(large):
+        zl = z_arr[large]
+        w = 1.0 / zl
+        rev = coeffs[::-1]
+        q = np.full(w.shape, rev[0], dtype=np.complex128)
+        dq = np.zeros(w.shape, dtype=np.complex128)
+        for ck in rev[1:]:
+            dq = dq * w + q
+            q = q * w + ck
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            abs_q = np.abs(q)
+            denom = np.where(
+                np.isfinite(abs_q) & (abs_q > 1e-300), n - w * (dq / q), np.inf
+            )
+            abs_denom = np.abs(denom)
+            ratio[large] = np.where(
+                np.isfinite(abs_denom) & (abs_denom > 1e-300), zl / denom, 0.0
+            )
+
+    return np.where(np.isfinite(ratio), ratio, 0.0)
+
+
+def _relative_backward_error(coeffs: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """
+    Computes Bini's overflow-safe relative backward error:
+        |P(z)| / sum(|c_k| * |z|^(n-k))
+    using the reciprocal polynomial whenever |z| > 1.
+    """
+    z_arr = np.asarray(z, dtype=np.complex128)
+    c = np.asarray(coeffs, dtype=np.complex128)
+    if z_arr.size == 0 or c.size == 0:
+        return np.array([], dtype=np.float64)
+
+    ca = np.abs(c)
+    err = np.full(z_arr.shape, np.inf, dtype=np.float64)
+    abs_z = np.abs(z_arr)
+    small = abs_z <= 1.0
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        if np.any(small):
+            zs = z_arr[small]
+            az = abs_z[small]
+            p = np.full(zs.shape, c[0], dtype=np.complex128)
+            b = np.full(zs.shape, ca[0], dtype=np.float64)
+            for ck, cak in zip(c[1:], ca[1:]):
+                p = p * zs + ck
+                b = b * az + cak
+            err[small] = np.abs(p) / np.maximum(b, 1e-300)
+
+        large = ~small
+        if np.any(large):
+            zl = z_arr[large]
+            w = 1.0 / zl
+            aw = np.abs(w)
+            rev = c[::-1]
+            reva = ca[::-1]
+            q = np.full(w.shape, rev[0], dtype=np.complex128)
+            b = np.full(w.shape, reva[0], dtype=np.float64)
+            for ck, cak in zip(rev[1:], reva[1:]):
+                q = q * w + ck
+                b = b * aw + cak
+            err[large] = np.abs(q) / np.maximum(b, 1e-300)
+
+    return err
+
+
+def _eval_deriv_mag_safe(coeffs: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """
+    Computes a relative derivative magnitude |P'(z)| / sum(|c_k| |z|^(n-k))
+    (using the reciprocal polynomial when |z| > 1) so tiny simple roots on
+    wide-dynamic-range polynomials are not mistaken for multiple roots.
+    """
+    z_arr = np.asarray(z, dtype=np.complex128)
+    c = np.asarray(coeffs, dtype=np.complex128)
+    n = len(c) - 1
+    if z_arr.size == 0 or n <= 0:
+        return np.zeros(z_arr.shape, dtype=np.float64)
+
+    ca = np.abs(c)
+    mags = np.zeros(z_arr.shape, dtype=np.float64)
+    abs_z = np.abs(z_arr)
+    small = abs_z <= 1.0
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        if np.any(small):
+            zs = z_arr[small]
+            az = abs_z[small]
+            p = np.full(zs.shape, c[0], dtype=np.complex128)
+            dp = np.zeros(zs.shape, dtype=np.complex128)
+            b = np.full(zs.shape, ca[0], dtype=np.float64)
+            for ck, cak in zip(c[1:], ca[1:]):
+                dp = dp * zs + p
+                p = p * zs + ck
+                b = b * az + cak
+            mags[small] = np.abs(dp) / np.maximum(b, 1e-300)
+
+        large = ~small
+        if np.any(large):
+            zl = z_arr[large]
+            w = 1.0 / zl
+            aw = np.abs(w)
+            rev = c[::-1]
+            reva = ca[::-1]
+            q = np.full(w.shape, rev[0], dtype=np.complex128)
+            dq = np.zeros(w.shape, dtype=np.complex128)
+            b = np.full(w.shape, reva[0], dtype=np.float64)
+            for ck, cak in zip(rev[1:], reva[1:]):
+                dq = dq * w + q
+                q = q * w + ck
+                b = b * aw + cak
+            mags[large] = np.abs(n * q - w * dq) / np.maximum(b, 1e-300)
+
+    return np.where(np.isfinite(mags), mags, np.inf)
+
+
+def _polish_roots_aberth_ehrlich(
+    ga_seeds: np.ndarray,
+    coeffs: np.ndarray,
+    max_iter: int = 200,
+    tol: float = 1e-14,
+) -> np.ndarray:
+    """
+    Refines complex polynomial roots simultaneously using overflow-safe
+    Aberth-Ehrlich iteration seeded with top GA candidates and completed on
+    a Bini-scaled asymmetric circle.
+    """
+    c = np.asarray(coeffs, dtype=np.complex128).copy()
+
+    # Strip exact leading zeros
+    while c.size > 1 and c[0] == 0.0:
+        c = c[1:]
+
+    # Deflate exact trailing zeros (roots at 0.0 + 0.0j)
+    zero_mult = 0
+    while c.size > 1 and c[-1] == 0.0:
+        c = c[:-1]
+        zero_mult += 1
+
+    zero_roots = np.zeros(zero_mult, dtype=np.complex128)
+    n = c.size - 1
+    if n <= 0:
+        return zero_roots
+
+    scale = float(np.max(np.abs(c)))
+    if scale > 0.0 and np.isfinite(scale):
+        c = c / scale
+
+    if n == 1:
+        linear_root = np.array([-c[1] / c[0]], dtype=np.complex128)
+        return (
+            np.concatenate((zero_roots, linear_root))
+            if zero_mult > 0
+            else linear_root
+        )
+
+    # Build n distinct initial seeds: prioritize already-accurate GA candidates
+    # (berr < 1e-3) so coarse giant-Cauchy-bound seeds never destabilize inner roots.
+    init_list: list[complex] = []
+    if ga_seeds.size > 0:
+        finite_ga = ga_seeds.astype(np.complex128, copy=False)
+        finite_ga = finite_ga[np.isfinite(finite_ga) & (np.abs(finite_ga) > 0.0)]
+        if finite_ga.size > 0:
+            dedup = _deduplicate_seeds(finite_ga, is_complex=True, decimals=4)
+            berr = _relative_backward_error(c, dedup)
+            good_mask = np.isfinite(berr) & (berr < 1e-3)
+            dedup = dedup[good_mask]
+            berr = berr[good_mask]
+            order = np.argsort(berr, kind="mergesort")
+            for idx in order:
+                cand = complex(dedup[idx])
+                if all(abs(cand - s) >= 1e-3 for s in init_list):
+                    init_list.append(cand)
+                    if len(init_list) == n:
+                        break
+
+    # Complete remaining seeds on a Bini-scaled asymmetric circle
+    if len(init_list) < n:
+        c0_abs = abs(c[0])
+        cn_abs = abs(c[-1])
+        if c0_abs > 0.0 and cn_abs > 0.0:
+            r0 = float((cn_abs / max(c0_abs, 1e-300)) ** (1.0 / n))
+            if not np.isfinite(r0) or r0 == 0.0:
+                r0 = 1.0
+            else:
+                r0 = float(np.clip(r0, 0.1, 10.0))
+        else:
+            r0 = 1.0
+
+        angles = 2.0 * np.pi * (np.arange(n) + 0.13) / n
+        circle = r0 * np.exp(1j * angles)
+
+        if not init_list:
+            init_list = [complex(val) for val in circle]
+        else:
+            existing = np.array(init_list, dtype=np.complex128)
+            dists = np.min(np.abs(circle[:, None] - existing[None, :]), axis=1)
+            for idx in np.argsort(-dists):
+                init_list.append(complex(circle[idx]))
+                if len(init_list) == n:
+                    break
+
+    z = np.array(init_list[:n], dtype=np.complex128)
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for _ in range(max_iter):
+            newton_step = _eval_newton_step_safe(c, z)
+            diff = z[:, None] - z[None, :]
+            np.fill_diagonal(diff, np.inf)
+            diff = np.where(np.abs(diff) < 1e-300, 1e-12, diff)
+            s = np.sum(1.0 / diff, axis=1)
+            denom = 1.0 - newton_step * s
+            abs_denom = np.abs(denom)
+            step = np.where(
+                np.isfinite(abs_denom) & (abs_denom > 1e-300),
+                newton_step / denom,
+                newton_step,
+            )
+            step = np.where(np.isfinite(step), step, 0.0)
+            z = z - step
+            rel_step = np.abs(step) / np.maximum(1.0, np.abs(z))
+            if np.max(rel_step) < tol:
+                break
+
+    if zero_mult > 0:
+        return np.concatenate((zero_roots, z))
+    return z
+
+
 def _polish_roots_newton(
     seeds: np.ndarray,
     norm_coeffs: np.ndarray,
@@ -332,6 +587,30 @@ def _finalize_roots(
         top_idx = _select_top_k_indices(ranks, top_k)
         selected_idx = np.union1d(hq_idx, top_idx)
         seeds = candidates[selected_idx]
+
+        if is_complex:
+            shifted_coeffs = norm_coeffs.astype(np.complex128, copy=True)
+            shifted_coeffs[-1] = shifted_coeffs[-1] - complex(norm_y)
+            eval_cands = _polish_roots_aberth_ehrlich(seeds, shifted_coeffs)
+            if eval_cands.size == 0:
+                return np.array([], dtype=out_dtype)
+
+            berr = _relative_backward_error(shifted_coeffs, eval_cands)
+            berr_tol = max(10.0 ** (-(options.root_precision + 1)), 1e-11)
+            mask = np.isfinite(eval_cands) & np.isfinite(berr) & (berr < berr_tol)
+            if not np.any(mask):
+                return np.array([], dtype=out_dtype)
+
+            deriv_mags = _eval_deriv_mag_safe(shifted_coeffs, eval_cands[mask])
+            return _cluster_roots(
+                eval_cands[mask],
+                berr[mask],
+                deriv_mags,
+                options.root_precision,
+                is_complex=True,
+                polished=True,
+            )
+
         eval_cands = _polish_roots_newton(
             seeds, norm_coeffs, norm_y, is_complex, bound
         )

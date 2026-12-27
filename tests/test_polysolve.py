@@ -1018,3 +1018,101 @@ def test_cuda_shared_memory_fallback_reports_degree() -> None:
 
     with pytest.warns(UserWarning, match=rf"Polynomial degree \({degree}\) exceeds"):
         poly.get_real_roots(opts, use_cuda=True)
+
+
+def _bini_backward_error(coeffs: np.ndarray, roots: np.ndarray) -> float:
+    """Computes mean overflow-safe Bini relative backward error for tests."""
+    z = np.asarray(roots, dtype=np.complex128)
+    c = np.asarray(coeffs, dtype=np.complex128)
+    ca = np.abs(c)
+    err = np.empty(z.shape, dtype=np.float64)
+    small = np.abs(z) <= 1.0
+    if np.any(small):
+        zs = z[small]
+        az = np.abs(zs)
+        p = np.full(zs.shape, c[0], dtype=np.complex128)
+        b = np.full(zs.shape, ca[0], dtype=np.float64)
+        for ck, cak in zip(c[1:], ca[1:]):
+            p = p * zs + ck
+            b = b * az + cak
+        err[small] = np.abs(p) / np.maximum(b, 1e-300)
+    large = ~small
+    if np.any(large):
+        zl = z[large]
+        w = 1.0 / zl
+        aw = np.abs(w)
+        rev = c[::-1]
+        reva = ca[::-1]
+        q = np.full(w.shape, rev[0], dtype=np.complex128)
+        b = np.full(w.shape, reva[0], dtype=np.float64)
+        for ck, cak in zip(rev[1:], reva[1:]):
+            q = q * w + ck
+            b = b * aw + cak
+        err[large] = np.abs(q) / np.maximum(b, 1e-300)
+    return float(np.mean(err))
+
+
+@pytest.mark.parametrize(
+    "use_cuda",
+    [
+        False,
+        pytest.param(True, marks=pytest.mark.skipif(not _CUPY_AVAILABLE, reason="CUDA unavailable.")),
+    ],
+    ids=["cpu", "cuda"],
+)
+@pytest.mark.parametrize("deg", [20, 40])
+@pytest.mark.parametrize("is_complex_coeffs", [False, True])
+def test_high_degree_full_recall_and_precision(
+    use_cuda: bool, deg: int, is_complex_coeffs: bool
+) -> None:
+    """Tests Aberth-Ehrlich polish finds all deg roots at machine precision."""
+    rng = np.random.default_rng(123 + deg)
+    if is_complex_coeffs:
+        coeffs = rng.uniform(-1.0, 1.0, deg + 1) + 1j * rng.uniform(-1.0, 1.0, deg + 1)
+    else:
+        coeffs = rng.uniform(0.0, 1.0, deg + 1)
+    poly = Function.from_coefficients(coeffs)
+    opts = GA_Options(
+        num_of_generations=15,
+        data_size=5000,
+        root_precision=12,
+        find_complex=True,
+        polish=True,
+        seed=42,
+    )
+    roots = poly.get_roots(opts, use_cuda=use_cuda)
+    assert roots.dtype == np.complex128
+    assert roots.size == deg
+    assert _bini_backward_error(coeffs, roots) < 1e-12
+
+
+def test_ill_conditioned_stability_beats_numpy() -> None:
+    """Tests PolySolve achieves lower backward error than np.roots on ill-conditioned polynomials."""
+    opts = GA_Options(
+        num_of_generations=15,
+        data_size=5000,
+        root_precision=12,
+        find_complex=True,
+        polish=True,
+        seed=42,
+    )
+
+    rng = np.random.default_rng(7)
+    c_tiny = rng.uniform(-1.0, 1.0, 31)
+    c_tiny[0] = 1e-12
+    ps_tiny = Function.from_coefficients(c_tiny).get_roots(opts, use_cuda=False)
+    np_tiny = np.roots(c_tiny)
+    assert ps_tiny.size == 30
+    ps_err = _bini_backward_error(c_tiny, ps_tiny)
+    np_err = _bini_backward_error(c_tiny, np_tiny)
+    assert ps_err < 1e-13
+    assert ps_err < np_err
+
+    c_spread = np.array([1e-12, 1.0, -1e6, 1e12, -1e6, 1.0, 1e-12], dtype=np.float64)
+    ps_spread = Function.from_coefficients(c_spread).get_roots(opts, use_cuda=False)
+    np_spread = np.roots(c_spread)
+    assert ps_spread.size == 6
+    ps_spread_err = _bini_backward_error(c_spread, ps_spread)
+    np_spread_err = _bini_backward_error(c_spread, np_spread)
+    assert ps_spread_err < 1e-13
+    assert ps_spread_err < np_spread_err
