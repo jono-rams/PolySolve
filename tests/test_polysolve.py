@@ -9,7 +9,7 @@ import numpy.testing as npt
 import pytest
 
 import polysolve
-from polysolve import Function, GA_Options, GAOptions, _CUPY_AVAILABLE
+from polysolve import _CUPY_AVAILABLE, Function, GA_Options, GAOptions
 from polysolve.kernels_cpu import (
     _calculate_ranks_complex_numba,
     _calculate_ranks_numba,
@@ -1254,7 +1254,8 @@ def test_pure_ga_implicit_deflation_real_and_complex(use_cuda: bool) -> None:
     assert c1.dtype == np.complex128
     assert np.array_equal(c1, c2)
     assert c1.size == 3
-    sort_key = lambda arr: arr[np.lexsort((arr.imag, np.round(arr.real, 3)))]
+    def sort_key(arr: np.ndarray) -> np.ndarray:
+        return arr[np.lexsort((arr.imag, np.round(arr.real, 3)))]
     npt.assert_allclose(sort_key(c1), sort_key(complex_expected), atol=2e-2)
 
 

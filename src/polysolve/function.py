@@ -1,10 +1,15 @@
 import cmath
-from collections.abc import Sequence
 import copy
 import math
 import sys
-from typing import Any, Optional, Union
 import warnings
+from collections.abc import Sequence
+from typing import Any, Optional, Union
+
+try:
+    from typing import TypeGuard
+except ImportError:  # pragma: no cover
+    from typing_extensions import TypeGuard
 
 import numpy as np
 from numpy.polynomial import Polynomial
@@ -22,14 +27,14 @@ Scalar = Union[int, float, complex, np.number]
 CoeffInput = Union[Sequence[Scalar], np.ndarray]
 
 
-def _is_scalar(obj: object) -> bool:
+def _is_scalar(obj: object) -> TypeGuard[Scalar]:
     """Returns True if obj is a numeric scalar (excluding bool / np.bool_)."""
     return isinstance(obj, (int, float, complex, np.number)) and not isinstance(
         obj, (bool, np.bool_)
     )
 
 
-def _is_coeff_container(obj: object) -> bool:
+def _is_coeff_container(obj: object) -> TypeGuard[CoeffInput]:
     """Returns True if obj is a sequence (not str/bytes) or numpy ndarray."""
     return isinstance(obj, np.ndarray) or (
         isinstance(obj, Sequence)
@@ -245,12 +250,17 @@ class Function:
         self._largest_exponent = len(arr) - 1
         self._initialized = True
 
-    def _check_initialized(self) -> None:
-        """Raises a RuntimeError if the function coefficients have not been set."""
+    def _require_initialized(self) -> tuple[np.ndarray, Polynomial]:
+        """Raises RuntimeError if uninitialized; returns (coefficients, poly_obj)."""
         if not self._initialized or self._coefficients is None or self.poly_obj is None:
             raise RuntimeError(
                 "Function is not fully initialized. Call .set_coeffs() first."
             )
+        return self._coefficients, self.poly_obj
+
+    def _check_initialized(self) -> None:
+        """Raises a RuntimeError if the function coefficients have not been set."""
+        self._require_initialized()
 
     @property
     def coefficients(self) -> Optional[np.ndarray]:
@@ -279,8 +289,8 @@ class Function:
         Returns:
             The resulting y-value (or array of y-values).
         """
-        self._check_initialized()
-        return self.poly_obj(x_val)
+        _, poly_obj = self._require_initialized()
+        return poly_obj(x_val)
 
     def __call__(
         self, x_val: Union[int, float, complex, np.ndarray]
@@ -295,11 +305,11 @@ class Function:
         Returns:
             Function: A new Function object representing the derivative.
         """
-        self._check_initialized()
+        _, poly_obj = self._require_initialized()
         if self._largest_exponent == 0:
             return Function(0, [0])
 
-        deriv_poly = self.poly_obj.deriv(1)
+        deriv_poly = poly_obj.deriv(1)
         return Function.from_coefficients(deriv_poly.coef[::-1])
 
     def nth_derivative(self, n: int) -> "Function":
@@ -312,7 +322,7 @@ class Function:
         Returns:
             Function: A new Function object representing the nth derivative.
         """
-        self._check_initialized()
+        _, poly_obj = self._require_initialized()
 
         if isinstance(n, bool) or not isinstance(n, int) or n < 1:
             raise ValueError("Derivative order 'n' must be a positive integer.")
@@ -320,7 +330,7 @@ class Function:
         if n > self._largest_exponent:
             return Function(0, [0])
 
-        deriv_poly = self.poly_obj.deriv(n)
+        deriv_poly = poly_obj.deriv(n)
         return Function.from_coefficients(deriv_poly.coef[::-1])
 
     def integral(
@@ -335,14 +345,13 @@ class Function:
         Returns:
             Function: A new Function object representing the antiderivative.
         """
-        self._check_initialized()
+        _, base_poly = self._require_initialized()
         if not _is_scalar(constant_of_integration):
             raise ValueError(
                 "constant_of_integration must be a numeric scalar, "
                 f"but got {constant_of_integration!r}."
             )
 
-        base_poly = self.poly_obj
         if isinstance(
             constant_of_integration, (complex, np.complexfloating)
         ) and not np.issubdtype(base_poly.coef.dtype, np.complexfloating):
@@ -408,7 +417,7 @@ class Function:
         Raises:
             ValueError: If the polynomial is constant and equals y_val everywhere.
         """
-        self._check_initialized()
+        coeffs, _ = self._require_initialized()
         if options is None:
             options = GA_Options()
 
@@ -428,7 +437,7 @@ class Function:
                 target_y = float(y_val)
 
         if self._largest_exponent == 0:
-            if np.isclose(self._coefficients[0], target_y, rtol=1e-12, atol=1e-15):
+            if np.isclose(coeffs[0], target_y, rtol=1e-12, atol=1e-15):
                 raise ValueError(
                     "Constant polynomial equals target y_val everywhere "
                     "(infinitely many solutions)."
@@ -451,7 +460,7 @@ class Function:
             return self._solve_complex_numpy(complex(target_y), options)
 
         if use_cuda and cupy_available:
-            return self._solve_x_cuda(float(target_y), options)
+            return self._solve_x_cuda(float(target_y.real), options)
         if use_cuda:
             warnings.warn(
                 "use_cuda=True was specified, but CuPy is not installed. "
@@ -460,23 +469,27 @@ class Function:
                 UserWarning,
             )
 
-        return self._solve_x_numpy(float(target_y), options)
+        return self._solve_x_numpy(float(target_y.real), options)
 
     def _solve_x_numpy(self, y_val: float, options: GA_Options) -> np.ndarray:
         """Genetic algorithm implementation using NumPy (CPU)."""
-        return solve_x_numpy(self.coefficients, y_val, options)
+        coeffs, _ = self._require_initialized()
+        return solve_x_numpy(coeffs, y_val, options)
 
     def _solve_complex_numpy(self, y_val: complex, options: GA_Options) -> np.ndarray:
         """Complex-plane genetic algorithm implementation using NumPy (CPU)."""
-        return solve_complex_numpy(self.coefficients, y_val, options)
+        coeffs, _ = self._require_initialized()
+        return solve_complex_numpy(coeffs, y_val, options)
 
     def _solve_x_cuda(self, y_val: float, options: GA_Options) -> np.ndarray:
         """Genetic algorithm implementation using CuPy (GPU/CUDA)."""
-        return solve_x_cuda(self.coefficients, y_val, options)
+        coeffs, _ = self._require_initialized()
+        return solve_x_cuda(coeffs, y_val, options)
 
     def _solve_complex_cuda(self, y_val: complex, options: GA_Options) -> np.ndarray:
         """Complex-plane genetic algorithm implementation using CuPy (GPU/CUDA)."""
-        return solve_complex_cuda(self.coefficients, y_val, options)
+        coeffs, _ = self._require_initialized()
+        return solve_complex_cuda(coeffs, y_val, options)
 
     def __str__(self) -> str:
         """Returns a human-readable descending-power string representation."""
@@ -539,13 +552,13 @@ class Function:
     def __add__(self, other: Union["Function", Scalar]) -> "Function":
         """Adds another Function or a scalar constant to this function."""
         if isinstance(other, Function):
-            self._check_initialized()
-            other._check_initialized()
-            new_poly = self.poly_obj + other.poly_obj
+            _, p1 = self._require_initialized()
+            _, p2 = other._require_initialized()
+            new_poly = p1 + p2
             return Function.from_coefficients(new_poly.coef[::-1])
         if _is_scalar(other):
-            self._check_initialized()
-            new_poly = self.poly_obj + other
+            _, p1 = self._require_initialized()
+            new_poly = p1 + other
             return Function.from_coefficients(new_poly.coef[::-1])
         return NotImplemented
 
@@ -558,60 +571,60 @@ class Function:
     def __sub__(self, other: Union["Function", Scalar]) -> "Function":
         """Subtracts another Function or a scalar constant from this function."""
         if isinstance(other, Function):
-            self._check_initialized()
-            other._check_initialized()
-            new_poly = self.poly_obj - other.poly_obj
+            _, p1 = self._require_initialized()
+            _, p2 = other._require_initialized()
+            new_poly = p1 - p2
             return Function.from_coefficients(new_poly.coef[::-1])
         if _is_scalar(other):
-            self._check_initialized()
-            new_poly = self.poly_obj - other
+            _, p1 = self._require_initialized()
+            new_poly = p1 - other
             return Function.from_coefficients(new_poly.coef[::-1])
         return NotImplemented
 
     def __rsub__(self, other: Scalar) -> "Function":
         """Handles scalar subtraction from the right (e.g., 5 - func)."""
         if _is_scalar(other):
-            self._check_initialized()
-            new_poly = other - self.poly_obj
+            _, p1 = self._require_initialized()
+            new_poly = other - p1
             return Function.from_coefficients(new_poly.coef[::-1])
         return NotImplemented
 
     def __neg__(self) -> "Function":
         """Returns the negation of this function (-f)."""
-        self._check_initialized()
-        return Function.from_coefficients(-self._coefficients)
+        coeffs, _ = self._require_initialized()
+        return Function.from_coefficients(-coeffs)
 
     def __pos__(self) -> "Function":
         """Returns a copy of this function (+f)."""
-        self._check_initialized()
-        return Function.from_coefficients(self._coefficients)
+        coeffs, _ = self._require_initialized()
+        return Function.from_coefficients(coeffs)
 
     def __pow__(self, power: int) -> "Function":
         """Raises the polynomial to a non-negative integer power."""
-        self._check_initialized()
+        _, p1 = self._require_initialized()
         if isinstance(power, bool) or not isinstance(power, int) or power < 0:
             raise ValueError("Power must be a non-negative integer.")
         if power == 0:
             return Function(0, [1])
-        new_poly = self.poly_obj**power
+        new_poly = p1**power
         return Function.from_coefficients(new_poly.coef[::-1])
 
     def _multiply_by_scalar(self, scalar: Scalar) -> "Function":
         """Helper method to multiply the function by a scalar constant."""
-        self._check_initialized()
+        coeffs, _ = self._require_initialized()
 
         if scalar == 0:
             return Function(0, [0])
 
-        new_coefficients = self._strip_leading_zeros(self._coefficients * scalar)
+        new_coefficients = self._strip_leading_zeros(coeffs * scalar)
         return Function.from_coefficients(new_coefficients)
 
     def _multiply_by_function(self, other: "Function") -> "Function":
         """Helper method for polynomial multiplication (Function * Function)."""
-        self._check_initialized()
-        other._check_initialized()
+        _, p1 = self._require_initialized()
+        _, p2 = other._require_initialized()
 
-        new_poly = self.poly_obj * other.poly_obj
+        new_poly = p1 * p2
         return Function.from_coefficients(new_poly.coef[::-1])
 
     def __mul__(self, other: Union["Function", Scalar]) -> "Function":
@@ -631,20 +644,20 @@ class Function:
     def __imul__(self, other: Union["Function", Scalar]) -> "Function":
         """Performs in-place multiplication by a numeric scalar or another Function."""
         if _is_scalar(other):
-            self._check_initialized()
+            coeffs, _ = self._require_initialized()
             if other == 0:
                 self._set_from_array(np.array([0.0], dtype=np.float64))
             else:
-                new_coeffs = self._strip_leading_zeros(self._coefficients * other)
-                self._set_from_array(new_coeffs)
+                new_coeffs = self._strip_leading_zeros(np.asarray(coeffs * other))
+                self._set_from_array(np.asarray(new_coeffs))
             return self
 
         if isinstance(other, self.__class__):
-            self._check_initialized()
-            other._check_initialized()
-            new_poly = self.poly_obj * other.poly_obj
-            new_coeffs = self._strip_leading_zeros(new_poly.coef[::-1])
-            self._set_from_array(new_coeffs)
+            _, p1 = self._require_initialized()
+            _, p2 = other._require_initialized()
+            new_poly = p1 * p2
+            new_coeffs = self._strip_leading_zeros(np.asarray(new_poly.coef[::-1]))
+            self._set_from_array(np.asarray(new_coeffs))
             return self
 
         return NotImplemented
@@ -657,7 +670,12 @@ class Function:
         if not isinstance(other, Function):
             return NotImplemented
 
-        if not self._initialized or not other._initialized:
+        if (
+            not self._initialized
+            or not other._initialized
+            or self.poly_obj is None
+            or other.poly_obj is None
+        ):
             return False
 
         c1 = self.poly_obj.coef
@@ -681,13 +699,13 @@ class Function:
             RuntimeError: If the function is not initialized.
             ValueError: If the function is not degree 2.
         """
-        self._check_initialized()
+        coeffs, _ = self._require_initialized()
         if self._largest_exponent != 2:
             raise ValueError(
                 "Input function must be quadratic (degree 2) to use quadratic_solve."
             )
 
-        a, b, c = self._coefficients
+        a, b, c = coeffs
 
         discriminant = (b**2) - (4 * a * c)
         sqrt_discriminant = cmath.sqrt(discriminant)

@@ -1,5 +1,6 @@
-from typing import Any, Union
 import warnings
+from typing import Any, Union
+
 import numpy as np
 
 from .kernels_cpu import (
@@ -393,7 +394,7 @@ def _polish_roots_newton(
     else:
         x = seeds.astype(np.float64, copy=True)
         coeffs_eval = norm_coeffs.astype(np.float64, copy=False)
-        y_eval = float(norm_y)
+        y_eval = float(norm_y.real)
 
     x = _deduplicate_seeds(x, is_complex)
     if x.size == 0:
@@ -576,7 +577,7 @@ def _snap_real_roots_newton(
         y_eval: Union[float, complex] = complex(norm_y)
     else:
         coeffs_eval = norm_coeffs.astype(np.float64, copy=False)
-        y_eval = float(norm_y)
+        y_eval = float(norm_y.real)
 
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         for _ in range(max_iter):
@@ -661,7 +662,7 @@ def _finalize_roots(
         y_eval: Union[float, complex] = complex(norm_y)
     else:
         coeffs_eval = norm_coeffs.astype(np.float64, copy=False)
-        y_eval = float(norm_y)
+        y_eval = float(norm_y.real)
 
     if polish:
         hq_idx = np.flatnonzero(ranks > quality_threshold)
@@ -837,7 +838,7 @@ def solve_x_numpy(
         eval_y: Union[float, complex] = complex(norm_y)
     else:
         eval_coeffs = norm_coeffs.astype(np.float64, copy=False)
-        eval_y = float(norm_y)
+        eval_y = float(norm_y.real)
 
     elite_size = int(data_size * options.elite_ratio)
     crossover_size = int(data_size * options.crossover_ratio)
@@ -1214,7 +1215,7 @@ def solve_x_cuda(
             deflated_gpu = _get_cuda_kernel('fitness_kernel_complex_deflated')
     else:
         d_coefficients = cupy.array(norm_coeffs, dtype=cupy.float64)
-        d_y_val = cupy.float64(float(norm_y))
+        d_y_val = cupy.float64(float(norm_y.real))
         required_shared_mem_bytes = num_coeffs * 8
 
         if required_shared_mem_bytes > max_shared_mem:

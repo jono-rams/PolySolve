@@ -1,7 +1,7 @@
-from dataclasses import dataclass
 import math
-from typing import Optional
 import warnings
+from dataclasses import dataclass
+from typing import Optional
 
 _RATIO_SUM_TOLERANCE = 1e-12
 

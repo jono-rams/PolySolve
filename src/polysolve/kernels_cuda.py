@@ -16,11 +16,11 @@ except Exception:
 # The CUDA kernels for the fitness function
 _FITNESS_KERNEL_FLOAT = """
 extern "C" __global__ void fitness_kernel(
-    const double* __restrict__ coefficients, 
-    int num_coefficients, 
-    const double* __restrict__ x_vals, 
-    double* __restrict__ ranks, 
-    int size, 
+    const double* __restrict__ coefficients,
+    int num_coefficients,
+    const double* __restrict__ x_vals,
+    double* __restrict__ ranks,
+    int size,
     double y_val)
 {
     int idx = threadIdx.x + blockIdx.x * blockDim.x;
@@ -35,7 +35,7 @@ extern "C" __global__ void fitness_kernel(
         }
 
         ans -= y_val;
-        
+
         if (isinf(ans) || isnan(ans)) {
             ranks[idx] = 0.0;
         } else {
@@ -47,11 +47,11 @@ extern "C" __global__ void fitness_kernel(
 
 _FITNESS_KERNEL_FLOAT_DYNAMIC = """
 extern "C" __global__ void fitness_kernel_shared(
-    const double* __restrict__ coefficients, 
-    int num_coefficients, 
-    const double* __restrict__ x_vals, 
-    double* __restrict__ ranks, 
-    int size, 
+    const double* __restrict__ coefficients,
+    int num_coefficients,
+    const double* __restrict__ x_vals,
+    double* __restrict__ ranks,
+    int size,
     double y_val)
 {
     // Dynamic Shared Memory declaration
@@ -75,7 +75,7 @@ extern "C" __global__ void fitness_kernel_shared(
         }
 
         ans -= y_val;
-        
+
         if (isinf(ans) || isnan(ans)) {
             ranks[idx] = 0.0;
         } else {
@@ -97,18 +97,18 @@ __device__ Complex c_add(Complex a, Complex b) {
 
 __device__ Complex c_mul(Complex a, Complex b) {
     return {
-        a.r * b.r - a.i * b.i, 
-        a.r * b.i + a.i * b.r 
+        a.r * b.r - a.i * b.i,
+        a.r * b.i + a.i * b.r
     };
 }
 
 extern "C" __global__ void fitness_kernel_complex(
-    const double* __restrict__ coeffs_real, 
+    const double* __restrict__ coeffs_real,
     const double* __restrict__ coeffs_imag,
-    int num_coefficients, 
+    int num_coefficients,
     const double* __restrict__ sol_real,
     const double* __restrict__ sol_imag,
-    double* __restrict__ ranks, 
+    double* __restrict__ ranks,
     int size,
     double y_real,
     double y_imag)
@@ -127,11 +127,11 @@ extern "C" __global__ void fitness_kernel_complex(
         }
 
         Complex diff = {ans.r - y_real, ans.i - y_imag};
-        
+
         if (isinf(diff.r) || isinf(diff.i) || isnan(diff.r) || isnan(diff.i)) {
             ranks[idx] = 0.0;
         } else {
-            double modulus = hypot(diff.r, diff.i); 
+            double modulus = hypot(diff.r, diff.i);
             ranks[idx] = 1.0 / (modulus + 1e-15);
         }
     }
@@ -150,18 +150,18 @@ __device__ Complex c_add(Complex a, Complex b) {
 
 __device__ Complex c_mul(Complex a, Complex b) {
     return {
-        a.r * b.r - a.i * b.i, 
-        a.r * b.i + a.i * b.r 
+        a.r * b.r - a.i * b.i,
+        a.r * b.i + a.i * b.r
     };
 }
 
 extern "C" __global__ void fitness_kernel_complex_shared(
-    const double* __restrict__ coeffs_real, 
+    const double* __restrict__ coeffs_real,
     const double* __restrict__ coeffs_imag,
-    int num_coefficients, 
+    int num_coefficients,
     const double* __restrict__ sol_real,
     const double* __restrict__ sol_imag,
-    double* __restrict__ ranks, 
+    double* __restrict__ ranks,
     int size,
     double y_real,
     double y_imag)
@@ -194,7 +194,7 @@ extern "C" __global__ void fitness_kernel_complex_shared(
         if (isinf(diff.r) || isinf(diff.i) || isnan(diff.r) || isnan(diff.i)) {
             ranks[idx] = 0.0;
         } else {
-            double modulus = hypot(diff.r, diff.i); 
+            double modulus = hypot(diff.r, diff.i);
             ranks[idx] = 1.0 / (modulus + 1e-15);
         }
     }
