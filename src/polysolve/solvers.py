@@ -3,8 +3,11 @@ import warnings
 import numpy as np
 
 from .kernels_cpu import (
+    _calculate_ranks_complex_deflated_numba,
     _calculate_ranks_complex_numba,
+    _calculate_ranks_deflated_numba,
     _calculate_ranks_numba,
+    _calculate_ranks_real_x_complex_coeffs_deflated_numba,
     _calculate_ranks_real_x_complex_coeffs_numba,
 )
 from .kernels_cuda import _get_cuda_kernel, cupy
@@ -611,8 +614,60 @@ def _finalize_roots(
                 polished=True,
             )
 
-        eval_cands = _polish_roots_newton(
-            seeds, norm_coeffs, norm_y, is_complex, bound
+        # Real-line polish (is_complex=False, polish=True):
+        # Run simultaneous Aberth-Ehrlich, keep candidates near the real axis,
+        # snap them on the real line without worsening backward error, and
+        # verify via overflow-safe Bini relative backward error.
+        shifted_coeffs = norm_coeffs.astype(np.complex128, copy=True)
+        shifted_coeffs[-1] = shifted_coeffs[-1] - complex(norm_y)
+        ae_roots = _polish_roots_aberth_ehrlich(seeds, shifted_coeffs)
+        if ae_roots.size == 0:
+            return np.array([], dtype=np.float64)
+
+        imag_tol = max(1e-3, 10.0 ** (-options.root_precision)) * np.maximum(
+            1.0, np.abs(ae_roots.real)
+        )
+        near_real = ae_roots[
+            np.isfinite(ae_roots) & (np.abs(ae_roots.imag) <= imag_tol)
+        ]
+        if near_real.size == 0:
+            return np.array([], dtype=np.float64)
+
+        real_cands = near_real.real.astype(np.float64, copy=False)
+        raw_berr = _relative_backward_error(shifted_coeffs, real_cands)
+        snapped = _polish_roots_newton(
+            real_cands, norm_coeffs, norm_y, is_complex=False, bound=bound
+        )
+        # Merge raw real_cands and snapped candidates, preferring snapped only
+        # when finite and not worse than raw (guards high-degree Horner overflow).
+        if snapped.size > 0:
+            snapped_berr = _relative_backward_error(shifted_coeffs, snapped)
+            good_snapped = np.isfinite(snapped) & np.isfinite(snapped_berr)
+            combined_cands = np.concatenate((real_cands, snapped[good_snapped]))
+            combined_berr = np.concatenate(
+                (raw_berr, snapped_berr[good_snapped])
+            )
+        else:
+            combined_cands = real_cands
+            combined_berr = raw_berr
+
+        berr_tol = max(10.0 ** (-(options.root_precision + 1)), 1e-11)
+        mask = (
+            np.isfinite(combined_cands)
+            & np.isfinite(combined_berr)
+            & (combined_berr < berr_tol)
+        )
+        if not np.any(mask):
+            return np.array([], dtype=np.float64)
+
+        deriv_mags = _eval_deriv_mag_safe(shifted_coeffs, combined_cands[mask])
+        return _cluster_roots(
+            combined_cands[mask],
+            combined_berr[mask],
+            deriv_mags,
+            options.root_precision,
+            is_complex=False,
+            polished=True,
         )
     else:
         eval_cands = candidates[ranks > quality_threshold]
@@ -667,6 +722,37 @@ def _select_cuda_final_indices(
     return top_indices
 
 
+def _finalize_deflated_roots(
+    accumulated_roots: list[Any],
+    norm_coeffs: np.ndarray,
+    norm_y: Union[float, complex],
+    root_precision: int,
+    is_complex: bool,
+) -> np.ndarray:
+    """
+    Runs a final clustering pass over roots collected across implicit Maehly
+    deflation rounds using exact residuals and derivatives of the original
+    polynomial.
+    """
+    out_dtype = np.complex128 if is_complex else np.float64
+    if not accumulated_roots:
+        return np.array([], dtype=out_dtype)
+
+    roots_arr = np.array(accumulated_roots, dtype=out_dtype)
+    shifted_coeffs = norm_coeffs.astype(np.complex128, copy=True)
+    shifted_coeffs[-1] = shifted_coeffs[-1] - complex(norm_y)
+    berr = _relative_backward_error(shifted_coeffs, roots_arr)
+    deriv_mags = _eval_deriv_mag_safe(shifted_coeffs, roots_arr)
+    return _cluster_roots(
+        roots_arr,
+        berr,
+        deriv_mags,
+        root_precision,
+        is_complex=is_complex,
+        polished=False,
+    )
+
+
 def solve_x_numpy(
     coefficients: np.ndarray, y_val: float, options: GA_Options
 ) -> np.ndarray:
@@ -690,7 +776,6 @@ def solve_x_numpy(
     mutation_size = int(data_size * options.mutation_ratio)
     random_size = data_size - elite_size - crossover_size - mutation_size
 
-    # Pre-calculate indices for slicing the destination array
     idx_elite_end = elite_size
     idx_cross_end = idx_elite_end + crossover_size
     idx_mut_end = idx_cross_end + mutation_size
@@ -700,80 +785,132 @@ def solve_x_numpy(
     max_r = bound
     additive_std = options.mutation_strength * 1e-2 * max(1.0, bound)
 
-    rng = np.random.default_rng(options.seed)
+    polish = bool(getattr(options, "polish", True))
+    use_deflation = bool(getattr(options, "deflate", False)) and not polish
+    degree = max(1, len(coefficients) - 1)
+    max_rounds = degree if use_deflation else 1
+    pole_eps = float(max(1e-7, 0.5 * (10.0 ** (-options.root_precision))))
+    cluster_tol = 10.0 ** (-options.root_precision)
 
-    # Create initial random solutions
-    src_solutions = rng.uniform(min_r, max_r, data_size)
+    rng = np.random.default_rng(options.seed)
     dst_solutions = np.empty(data_size, dtype=np.float64)
     ranks = np.empty(data_size, dtype=np.float64)
+    accumulated_roots: list[float] = []
 
-    def _eval_ranks(solutions: np.ndarray) -> None:
-        if is_complex_coeffs:
+    def _eval_ranks(
+        solutions: np.ndarray, found_arr: Union[np.ndarray, None]
+    ) -> None:
+        if found_arr is not None and found_arr.size > 0:
+            if is_complex_coeffs:
+                _calculate_ranks_real_x_complex_coeffs_deflated_numba(
+                    solutions, eval_coeffs, eval_y, found_arr, pole_eps, ranks
+                )
+            else:
+                _calculate_ranks_deflated_numba(
+                    solutions, eval_coeffs, eval_y, found_arr, pole_eps, ranks
+                )
+        elif is_complex_coeffs:
             _calculate_ranks_real_x_complex_coeffs_numba(
                 solutions, eval_coeffs, eval_y, ranks
             )
         else:
             _calculate_ranks_numba(solutions, eval_coeffs, eval_y, ranks)
 
-    for _ in range(options.num_of_generations):
-        _eval_ranks(src_solutions)
+    for _ in range(max_rounds):
+        src_solutions = rng.uniform(min_r, max_r, data_size)
+        found_arr = (
+            np.array(accumulated_roots, dtype=np.float64)
+            if accumulated_roots
+            else None
+        )
 
-        # 1. Elitism: Keep the best solutions as-is
-        if elite_size > 0:
-            elite_indices = _select_top_k_indices(ranks, elite_size)
-            dst_solutions[:idx_elite_end] = src_solutions[elite_indices]
+        for _ in range(options.num_of_generations):
+            _eval_ranks(src_solutions, found_arr)
 
-        # 2. Crossover: Breed two parents from the fitter parent pool
-        if crossover_size > 0:
-            parent_pool_size = max(
-                1, min(data_size, int(data_size * options.selection_percentile))
-            )
-            parent_pool_indices = _select_top_k_indices(ranks, parent_pool_size)
+            # 1. Elitism: Keep the best solutions as-is
+            if elite_size > 0:
+                elite_indices = _select_top_k_indices(ranks, elite_size)
+                dst_solutions[:idx_elite_end] = src_solutions[elite_indices]
 
-            parents1 = src_solutions[
-                rng.choice(parent_pool_indices, crossover_size)
-            ]
-            parents2 = src_solutions[
-                rng.choice(parent_pool_indices, crossover_size)
-            ]
+            # 2. Crossover: Breed two parents from the fitter parent pool
+            if crossover_size > 0:
+                parent_pool_size = max(
+                    1,
+                    min(data_size, int(data_size * options.selection_percentile)),
+                )
+                parent_pool_indices = _select_top_k_indices(
+                    ranks, parent_pool_size
+                )
 
-            alpha = options.blend_alpha
-            p_min = np.minimum(parents1, parents2)
-            p_max = np.maximum(parents1, parents2)
-            parent_range = p_max - p_min
-            new_min = p_min - (alpha * parent_range)
-            new_max = p_max + (alpha * parent_range)
+                parents1 = src_solutions[
+                    rng.choice(parent_pool_indices, crossover_size)
+                ]
+                parents2 = src_solutions[
+                    rng.choice(parent_pool_indices, crossover_size)
+                ]
 
-            dst_solutions[idx_elite_end:idx_cross_end] = rng.uniform(
-                new_min, new_max
-            )
+                alpha = options.blend_alpha
+                p_min = np.minimum(parents1, parents2)
+                p_max = np.maximum(parents1, parents2)
+                parent_range = p_max - p_min
+                new_min = p_min - (alpha * parent_range)
+                new_max = p_max + (alpha * parent_range)
 
-        # 3. Mutation: Multiplicative + small additive perturbation (escapes x=0)
-        if mutation_size > 0:
-            mutation_candidates = src_solutions[
-                rng.integers(0, data_size, mutation_size)
-            ]
-            noise = rng.normal(0.0, options.mutation_strength, mutation_size)
-            additive_noise = rng.normal(0.0, additive_std, mutation_size)
-            dst_solutions[idx_cross_end:idx_mut_end] = (
-                mutation_candidates * (1.0 + noise) + additive_noise
-            )
+                dst_solutions[idx_elite_end:idx_cross_end] = rng.uniform(
+                    new_min, new_max
+                )
 
-        # 4. New Randoms: Add new blood to prevent getting stuck
-        if random_size > 0:
-            dst_solutions[idx_mut_end:] = rng.uniform(min_r, max_r, random_size)
+            # 3. Mutation: Multiplicative + small additive perturbation (escapes x=0)
+            if mutation_size > 0:
+                mutation_candidates = src_solutions[
+                    rng.integers(0, data_size, mutation_size)
+                ]
+                noise = rng.normal(0.0, options.mutation_strength, mutation_size)
+                additive_noise = rng.normal(0.0, additive_std, mutation_size)
+                dst_solutions[idx_cross_end:idx_mut_end] = (
+                    mutation_candidates * (1.0 + noise) + additive_noise
+                )
 
-        src_solutions, dst_solutions = dst_solutions, src_solutions
+            # 4. New Randoms: Add new blood to prevent getting stuck
+            if random_size > 0:
+                dst_solutions[idx_mut_end:] = rng.uniform(
+                    min_r, max_r, random_size
+                )
 
-    _eval_ranks(src_solutions)
-    return _finalize_roots(
-        src_solutions,
-        ranks,
+            src_solutions, dst_solutions = dst_solutions, src_solutions
+
+        # Verify candidates against the untouched original polynomial
+        _eval_ranks(src_solutions, None)
+        round_roots = _finalize_roots(
+            src_solutions,
+            ranks,
+            norm_coeffs,
+            norm_y,
+            options,
+            is_complex=False,
+            bound=bound,
+        )
+
+        if not use_deflation:
+            return round_roots
+
+        new_roots = [
+            float(r)
+            for r in round_roots
+            if all(abs(float(r) - prev) > cluster_tol for prev in accumulated_roots)
+        ]
+        if not new_roots:
+            break
+        accumulated_roots.extend(new_roots)
+        if len(accumulated_roots) >= degree:
+            break
+
+    return _finalize_deflated_roots(
+        accumulated_roots,
         norm_coeffs,
         norm_y,
-        options,
+        options.root_precision,
         is_complex=False,
-        bound=bound,
     )
 
 
@@ -803,82 +940,141 @@ def solve_complex_numpy(
     max_r = bound
     additive_std = options.mutation_strength * 1e-2 * max(1.0, bound)
 
-    rng = np.random.default_rng(options.seed)
+    polish = bool(getattr(options, "polish", True))
+    use_deflation = bool(getattr(options, "deflate", False)) and not polish
+    degree = max(1, len(coefficients) - 1)
+    max_rounds = degree if use_deflation else 1
+    pole_eps = float(max(1e-7, 0.5 * (10.0 ** (-options.root_precision))))
+    cluster_tol = 10.0 ** (-options.root_precision)
 
-    real_part = rng.uniform(min_r, max_r, data_size)
-    imag_part = rng.uniform(min_r, max_r, data_size)
-    src_solutions = real_part + 1j * imag_part
+    rng = np.random.default_rng(options.seed)
     dst_solutions = np.empty(data_size, dtype=np.complex128)
     ranks = np.empty(data_size, dtype=np.float64)
+    accumulated_roots: list[complex] = []
 
-    for _ in range(options.num_of_generations):
+    for _ in range(max_rounds):
+        real_part = rng.uniform(min_r, max_r, data_size)
+        imag_part = rng.uniform(min_r, max_r, data_size)
+        src_solutions = real_part + 1j * imag_part
+        found_arr = (
+            np.array(accumulated_roots, dtype=np.complex128)
+            if accumulated_roots
+            else None
+        )
+
+        for _ in range(options.num_of_generations):
+            if found_arr is not None and found_arr.size > 0:
+                _calculate_ranks_complex_deflated_numba(
+                    src_solutions,
+                    coeffs_complex,
+                    eval_y,
+                    found_arr,
+                    pole_eps,
+                    ranks,
+                )
+            else:
+                _calculate_ranks_complex_numba(
+                    src_solutions, coeffs_complex, eval_y, ranks
+                )
+
+            # 1. Elitism
+            if elite_size > 0:
+                elite_indices = _select_top_k_indices(ranks, elite_size)
+                dst_solutions[:idx_elite_end] = src_solutions[elite_indices]
+
+            # 2. Crossover: 2D Blend Crossover (BLX-alpha)
+            if crossover_size > 0:
+                parent_pool_size = max(
+                    1,
+                    min(data_size, int(data_size * options.selection_percentile)),
+                )
+                parent_pool_indices = _select_top_k_indices(
+                    ranks, parent_pool_size
+                )
+
+                p1 = src_solutions[
+                    rng.choice(parent_pool_indices, crossover_size)
+                ]
+                p2 = src_solutions[
+                    rng.choice(parent_pool_indices, crossover_size)
+                ]
+
+                diff_real = p2.real - p1.real
+                diff_imag = p2.imag - p1.imag
+                alpha = options.blend_alpha
+
+                u_real = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
+                u_imag = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
+
+                child_real = p1.real + (u_real * diff_real)
+                child_imag = p1.imag + (u_imag * diff_imag)
+                dst_solutions[idx_elite_end:idx_cross_end] = (
+                    child_real + 1j * child_imag
+                )
+
+            # 3. Mutation: Multiplicative + small additive perturbation (escapes 0)
+            if mutation_size > 0:
+                mut_candidates = src_solutions[
+                    rng.integers(0, data_size, mutation_size)
+                ]
+                noise_real = rng.normal(
+                    0.0, options.mutation_strength, mutation_size
+                )
+                noise_imag = rng.normal(
+                    0.0, options.mutation_strength, mutation_size
+                )
+                add_real = rng.normal(0.0, additive_std, mutation_size)
+                add_imag = rng.normal(0.0, additive_std, mutation_size)
+
+                dst_solutions[idx_cross_end:idx_mut_end] = (
+                    mut_candidates.real * (1.0 + noise_real) + add_real
+                ) + 1j * (mut_candidates.imag * (1.0 + noise_imag) + add_imag)
+
+            # 4. New Randoms
+            if random_size > 0:
+                rand_real = rng.uniform(min_r, max_r, random_size)
+                rand_imag = rng.uniform(min_r, max_r, random_size)
+                dst_solutions[idx_mut_end:] = rand_real + 1j * rand_imag
+
+            src_solutions, dst_solutions = dst_solutions, src_solutions
+
+        # Verify candidates against the untouched original polynomial
         _calculate_ranks_complex_numba(
             src_solutions, coeffs_complex, eval_y, ranks
         )
+        round_roots = _finalize_roots(
+            src_solutions,
+            ranks,
+            norm_coeffs,
+            norm_y,
+            options,
+            is_complex=True,
+            bound=bound,
+        )
 
-        # 1. Elitism
-        if elite_size > 0:
-            elite_indices = _select_top_k_indices(ranks, elite_size)
-            dst_solutions[:idx_elite_end] = src_solutions[elite_indices]
+        if not use_deflation:
+            return round_roots
 
-        # 2. Crossover: 2D Blend Crossover (BLX-alpha)
-        if crossover_size > 0:
-            parent_pool_size = max(
-                1, min(data_size, int(data_size * options.selection_percentile))
+        new_roots = [
+            complex(r)
+            for r in round_roots
+            if all(
+                abs(complex(r) - prev) > cluster_tol
+                for prev in accumulated_roots
             )
-            parent_pool_indices = _select_top_k_indices(ranks, parent_pool_size)
+        ]
+        if not new_roots:
+            break
+        accumulated_roots.extend(new_roots)
+        if len(accumulated_roots) >= degree:
+            break
 
-            p1 = src_solutions[rng.choice(parent_pool_indices, crossover_size)]
-            p2 = src_solutions[rng.choice(parent_pool_indices, crossover_size)]
-
-            diff_real = p2.real - p1.real
-            diff_imag = p2.imag - p1.imag
-            alpha = options.blend_alpha
-
-            u_real = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
-            u_imag = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
-
-            child_real = p1.real + (u_real * diff_real)
-            child_imag = p1.imag + (u_imag * diff_imag)
-            dst_solutions[idx_elite_end:idx_cross_end] = (
-                child_real + 1j * child_imag
-            )
-
-        # 3. Mutation: Multiplicative + small additive perturbation (escapes 0)
-        if mutation_size > 0:
-            mut_candidates = src_solutions[
-                rng.integers(0, data_size, mutation_size)
-            ]
-            noise_real = rng.normal(
-                0.0, options.mutation_strength, mutation_size
-            )
-            noise_imag = rng.normal(
-                0.0, options.mutation_strength, mutation_size
-            )
-            add_real = rng.normal(0.0, additive_std, mutation_size)
-            add_imag = rng.normal(0.0, additive_std, mutation_size)
-
-            dst_solutions[idx_cross_end:idx_mut_end] = (
-                mut_candidates.real * (1.0 + noise_real) + add_real
-            ) + 1j * (mut_candidates.imag * (1.0 + noise_imag) + add_imag)
-
-        # 4. New Randoms
-        if random_size > 0:
-            rand_real = rng.uniform(min_r, max_r, random_size)
-            rand_imag = rng.uniform(min_r, max_r, random_size)
-            dst_solutions[idx_mut_end:] = rand_real + 1j * rand_imag
-
-        src_solutions, dst_solutions = dst_solutions, src_solutions
-
-    _calculate_ranks_complex_numba(src_solutions, coeffs_complex, eval_y, ranks)
-    return _finalize_roots(
-        src_solutions,
-        ranks,
+    return _finalize_deflated_roots(
+        accumulated_roots,
         norm_coeffs,
         norm_y,
-        options,
+        options.root_precision,
         is_complex=True,
-        bound=bound,
     )
 
 
@@ -903,13 +1099,19 @@ def solve_x_cuda(
     max_r = bound
     additive_std = options.mutation_strength * 1e-2 * max(1.0, bound)
 
+    polish = bool(getattr(options, "polish", True))
+    use_deflation = bool(getattr(options, "deflate", False)) and not polish
+    degree = max(1, len(coefficients) - 1)
+    max_rounds = degree if use_deflation else 1
+    pole_eps = cupy.float64(max(1e-7, 0.5 * (10.0 ** (-options.root_precision))))
+    cluster_tol = 10.0 ** (-options.root_precision)
+
     rng = (
         cupy.random.RandomState(options.seed)
         if options.seed is not None
         else cupy.random
     )
 
-    d_src_solutions = rng.uniform(min_r, max_r, data_size, dtype=cupy.float64)
     d_dst_solutions = cupy.empty(data_size, dtype=cupy.float64)
     d_ranks = cupy.empty(data_size, dtype=cupy.float64)
 
@@ -917,6 +1119,7 @@ def solve_x_cuda(
     device = cupy.cuda.Device()
     max_shared_mem = device.attributes['MaxSharedMemoryPerBlock']
 
+    deflated_gpu = None
     if is_complex_coeffs:
         coeffs_complex = norm_coeffs.astype(np.complex128, copy=False)
         d_coeffs_real = cupy.array(coeffs_complex.real, dtype=cupy.float64)
@@ -928,9 +1131,9 @@ def solve_x_cuda(
         required_shared_mem_bytes = num_coeffs * 16
 
         if required_shared_mem_bytes > max_shared_mem:
-            degree = max(0, num_coeffs - 1)
+            deg_warn = max(0, num_coeffs - 1)
             warnings.warn(
-                f"Polynomial degree ({degree}) exceeds GPU Shared Memory limit "
+                f"Polynomial degree ({deg_warn}) exceeds GPU Shared Memory limit "
                 f"({max_shared_mem} bytes). Falling back to Global Memory (slower).",
                 UserWarning,
             )
@@ -939,15 +1142,17 @@ def solve_x_cuda(
         else:
             fitness_gpu = _get_cuda_kernel('fitness_kernel_complex_shared')
             kwargs = {'shared_mem': required_shared_mem_bytes}
+        if use_deflation:
+            deflated_gpu = _get_cuda_kernel('fitness_kernel_complex_deflated')
     else:
         d_coefficients = cupy.array(norm_coeffs, dtype=cupy.float64)
         d_y_val = cupy.float64(float(norm_y))
         required_shared_mem_bytes = num_coeffs * 8
 
         if required_shared_mem_bytes > max_shared_mem:
-            degree = max(0, num_coeffs - 1)
+            deg_warn = max(0, num_coeffs - 1)
             warnings.warn(
-                f"Polynomial degree ({degree}) exceeds GPU Shared Memory limit "
+                f"Polynomial degree ({deg_warn}) exceeds GPU Shared Memory limit "
                 f"({max_shared_mem} bytes). Falling back to Global Memory (slower).",
                 UserWarning,
             )
@@ -956,6 +1161,8 @@ def solve_x_cuda(
         else:
             fitness_gpu = _get_cuda_kernel('fitness_kernel_shared')
             kwargs = {'shared_mem': required_shared_mem_bytes}
+        if use_deflation:
+            deflated_gpu = _get_cuda_kernel('fitness_kernel_deflated')
 
     threads_per_block = 512
     blocks_per_grid = (data_size + threads_per_block - 1) // threads_per_block
@@ -964,8 +1171,50 @@ def solve_x_cuda(
     idx_cross_end = idx_elite_end + crossover_size
     idx_mut_end = idx_cross_end + mutation_size
 
-    def _run_fitness(d_solutions: Any) -> None:
-        if is_complex_coeffs:
+    def _run_fitness(
+        d_solutions: Any,
+        d_found_real: Any = None,
+        d_found_imag: Any = None,
+        num_found: int = 0,
+    ) -> None:
+        if num_found > 0 and deflated_gpu is not None:
+            if is_complex_coeffs:
+                deflated_gpu(
+                    (blocks_per_grid,),
+                    (threads_per_block,),
+                    (
+                        d_coeffs_real,
+                        d_coeffs_imag,
+                        num_coeffs,
+                        d_solutions,
+                        d_imag_zeros,
+                        d_ranks,
+                        data_size,
+                        d_y_real,
+                        d_y_imag,
+                        d_found_real,
+                        d_found_imag,
+                        num_found,
+                        pole_eps,
+                    ),
+                )
+            else:
+                deflated_gpu(
+                    (blocks_per_grid,),
+                    (threads_per_block,),
+                    (
+                        d_coefficients,
+                        num_coeffs,
+                        d_solutions,
+                        d_ranks,
+                        data_size,
+                        d_y_val,
+                        d_found_real,
+                        num_found,
+                        pole_eps,
+                    ),
+                )
+        elif is_complex_coeffs:
             fitness_gpu(
                 (blocks_per_grid,),
                 (threads_per_block,),
@@ -997,70 +1246,113 @@ def solve_x_cuda(
                 **kwargs,
             )
 
-    for _ in range(options.num_of_generations):
-        _run_fitness(d_src_solutions)
-
-        if elite_size > 0 or crossover_size > 0 or mutation_size > 0:
-            sorted_indices = cupy.argsort(-d_ranks)
-            d_sorted_src_solutions = d_src_solutions[sorted_indices]
-
-        # 1. Elitism
-        if elite_size > 0:
-            d_dst_solutions[:idx_elite_end] = d_sorted_src_solutions[
-                :elite_size
-            ]
-
-        # 2. Crossover
-        if crossover_size > 0:
-            parent_pool_size = max(
-                1, min(data_size, int(data_size * options.selection_percentile))
+    accumulated_roots: list[float] = []
+    for _ in range(max_rounds):
+        d_src_solutions = rng.uniform(
+            min_r, max_r, data_size, dtype=cupy.float64
+        )
+        num_found = len(accumulated_roots)
+        if num_found > 0:
+            d_found_real = cupy.array(accumulated_roots, dtype=cupy.float64)
+            d_found_imag = (
+                cupy.zeros(num_found, dtype=cupy.float64)
+                if is_complex_coeffs
+                else None
             )
-            p1_indices = rng.randint(0, parent_pool_size, crossover_size)
-            p2_indices = rng.randint(0, parent_pool_size, crossover_size)
-            d_p1 = d_sorted_src_solutions[p1_indices]
-            d_p2 = d_sorted_src_solutions[p2_indices]
+        else:
+            d_found_real = None
+            d_found_imag = None
 
-            alpha = options.blend_alpha
-            diff = d_p2 - d_p1
-            u = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
-            d_dst_solutions[idx_elite_end:idx_cross_end] = d_p1 + (u * diff)
+        for _ in range(options.num_of_generations):
+            _run_fitness(d_src_solutions, d_found_real, d_found_imag, num_found)
 
-        # 3. Mutation: Multiplicative + small additive perturbation (escapes x=0)
-        if mutation_size > 0:
-            mutation_indices = rng.randint(0, data_size, mutation_size)
-            d_mutation_candidates = d_sorted_src_solutions[mutation_indices]
-            noise = rng.normal(0.0, options.mutation_strength, mutation_size)
-            additive_noise = rng.normal(0.0, additive_std, mutation_size)
-            d_dst_solutions[idx_cross_end:idx_mut_end] = (
-                d_mutation_candidates * (1.0 + noise) + additive_noise
+            if elite_size > 0 or crossover_size > 0 or mutation_size > 0:
+                sorted_indices = cupy.argsort(-d_ranks)
+                d_sorted_src_solutions = d_src_solutions[sorted_indices]
+
+            # 1. Elitism
+            if elite_size > 0:
+                d_dst_solutions[:idx_elite_end] = d_sorted_src_solutions[
+                    :elite_size
+                ]
+
+            # 2. Crossover
+            if crossover_size > 0:
+                parent_pool_size = max(
+                    1,
+                    min(data_size, int(data_size * options.selection_percentile)),
+                )
+                p1_indices = rng.randint(0, parent_pool_size, crossover_size)
+                p2_indices = rng.randint(0, parent_pool_size, crossover_size)
+                d_p1 = d_sorted_src_solutions[p1_indices]
+                d_p2 = d_sorted_src_solutions[p2_indices]
+
+                alpha = options.blend_alpha
+                diff = d_p2 - d_p1
+                u = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
+                d_dst_solutions[idx_elite_end:idx_cross_end] = d_p1 + (u * diff)
+
+            # 3. Mutation: Multiplicative + small additive perturbation (escapes x=0)
+            if mutation_size > 0:
+                mutation_indices = rng.randint(0, data_size, mutation_size)
+                d_mutation_candidates = d_sorted_src_solutions[mutation_indices]
+                noise = rng.normal(
+                    0.0, options.mutation_strength, mutation_size
+                )
+                additive_noise = rng.normal(0.0, additive_std, mutation_size)
+                d_dst_solutions[idx_cross_end:idx_mut_end] = (
+                    d_mutation_candidates * (1.0 + noise) + additive_noise
+                )
+
+            # 4. New Randoms
+            if random_size > 0:
+                d_dst_solutions[idx_mut_end:] = rng.uniform(
+                    min_r, max_r, random_size, dtype=cupy.float64
+                )
+
+            d_src_solutions, d_dst_solutions = d_dst_solutions, d_src_solutions
+
+        # Verify final population against untouched original polynomial
+        _run_fitness(d_src_solutions, None, None, 0)
+
+        selected_indices = _select_cuda_final_indices(
+            d_ranks, data_size, num_coeffs, options
+        )
+        if selected_indices.size == 0:
+            round_roots = np.array([], dtype=np.float64)
+        else:
+            candidates_cpu = d_src_solutions[selected_indices].get()
+            ranks_cpu = d_ranks[selected_indices].get()
+            round_roots = _finalize_roots(
+                candidates_cpu,
+                ranks_cpu,
+                norm_coeffs,
+                norm_y,
+                options,
+                is_complex=False,
+                bound=bound,
             )
 
-        # 4. New Randoms
-        if random_size > 0:
-            d_dst_solutions[idx_mut_end:] = rng.uniform(
-                min_r, max_r, random_size, dtype=cupy.float64
-            )
+        if not use_deflation:
+            return round_roots
 
-        d_src_solutions, d_dst_solutions = d_dst_solutions, d_src_solutions
+        new_roots = [
+            float(r)
+            for r in round_roots
+            if all(abs(float(r) - prev) > cluster_tol for prev in accumulated_roots)
+        ]
+        if not new_roots:
+            break
+        accumulated_roots.extend(new_roots)
+        if len(accumulated_roots) >= degree:
+            break
 
-    _run_fitness(d_src_solutions)
-
-    selected_indices = _select_cuda_final_indices(
-        d_ranks, data_size, num_coeffs, options
-    )
-    if selected_indices.size == 0:
-        return np.array([], dtype=np.float64)
-
-    candidates_cpu = d_src_solutions[selected_indices].get()
-    ranks_cpu = d_ranks[selected_indices].get()
-    return _finalize_roots(
-        candidates_cpu,
-        ranks_cpu,
+    return _finalize_deflated_roots(
+        accumulated_roots,
         norm_coeffs,
         norm_y,
-        options,
+        options.root_precision,
         is_complex=False,
-        bound=bound,
     )
 
 
@@ -1092,16 +1384,19 @@ def solve_complex_cuda(
     max_r = bound
     additive_std = options.mutation_strength * 1e-2 * max(1.0, bound)
 
+    polish = bool(getattr(options, "polish", True))
+    use_deflation = bool(getattr(options, "deflate", False)) and not polish
+    degree = max(1, len(coefficients) - 1)
+    max_rounds = degree if use_deflation else 1
+    pole_eps = cupy.float64(max(1e-7, 0.5 * (10.0 ** (-options.root_precision))))
+    cluster_tol = 10.0 ** (-options.root_precision)
+
     rng = (
         cupy.random.RandomState(options.seed)
         if options.seed is not None
         else cupy.random
     )
 
-    # Structure-of-Arrays (SoA) split buffers avoid per-generation
-    # ascontiguousarray copies before launching the CUDA kernel.
-    d_src_real = rng.uniform(min_r, max_r, data_size, dtype=cupy.float64)
-    d_src_imag = rng.uniform(min_r, max_r, data_size, dtype=cupy.float64)
     d_dst_real = cupy.empty(data_size, dtype=cupy.float64)
     d_dst_imag = cupy.empty(data_size, dtype=cupy.float64)
     d_ranks = cupy.empty(data_size, dtype=cupy.float64)
@@ -1113,9 +1408,9 @@ def solve_complex_cuda(
     max_shared_mem = device.attributes['MaxSharedMemoryPerBlock']
 
     if required_shared_mem_bytes > max_shared_mem:
-        degree = max(0, num_coeffs - 1)
+        deg_warn = max(0, num_coeffs - 1)
         warnings.warn(
-            f"Polynomial degree ({degree}) exceeds GPU Shared Memory limit "
+            f"Polynomial degree ({deg_warn}) exceeds GPU Shared Memory limit "
             f"({max_shared_mem} bytes). Falling back to Global Memory (slower).",
             UserWarning,
         )
@@ -1125,6 +1420,12 @@ def solve_complex_cuda(
         fitness_gpu = _get_cuda_kernel('fitness_kernel_complex_shared')
         kwargs = {'shared_mem': required_shared_mem_bytes}
 
+    deflated_gpu = (
+        _get_cuda_kernel('fitness_kernel_complex_deflated')
+        if use_deflation
+        else None
+    )
+
     threads_per_block = 512
     blocks_per_grid = (data_size + threads_per_block - 1) // threads_per_block
 
@@ -1132,114 +1433,185 @@ def solve_complex_cuda(
     idx_cross_end = idx_elite_end + crossover_size
     idx_mut_end = idx_cross_end + mutation_size
 
-    def _run_fitness(d_real: Any, d_imag: Any) -> None:
-        fitness_gpu(
-            (blocks_per_grid,),
-            (threads_per_block,),
-            (
-                d_coeffs_real,
-                d_coeffs_imag,
-                num_coeffs,
-                d_real,
-                d_imag,
-                d_ranks,
-                data_size,
-                d_y_real,
-                d_y_imag,
-            ),
-            **kwargs,
+    def _run_fitness(
+        d_real: Any,
+        d_imag: Any,
+        d_found_real: Any = None,
+        d_found_imag: Any = None,
+        num_found: int = 0,
+    ) -> None:
+        if num_found > 0 and deflated_gpu is not None:
+            deflated_gpu(
+                (blocks_per_grid,),
+                (threads_per_block,),
+                (
+                    d_coeffs_real,
+                    d_coeffs_imag,
+                    num_coeffs,
+                    d_real,
+                    d_imag,
+                    d_ranks,
+                    data_size,
+                    d_y_real,
+                    d_y_imag,
+                    d_found_real,
+                    d_found_imag,
+                    num_found,
+                    pole_eps,
+                ),
+            )
+        else:
+            fitness_gpu(
+                (blocks_per_grid,),
+                (threads_per_block,),
+                (
+                    d_coeffs_real,
+                    d_coeffs_imag,
+                    num_coeffs,
+                    d_real,
+                    d_imag,
+                    d_ranks,
+                    data_size,
+                    d_y_real,
+                    d_y_imag,
+                ),
+                **kwargs,
+            )
+
+    accumulated_roots: list[complex] = []
+    for _ in range(max_rounds):
+        # Structure-of-Arrays (SoA) split buffers avoid per-generation
+        # ascontiguousarray copies before launching the CUDA kernel.
+        d_src_real = rng.uniform(min_r, max_r, data_size, dtype=cupy.float64)
+        d_src_imag = rng.uniform(min_r, max_r, data_size, dtype=cupy.float64)
+        num_found = len(accumulated_roots)
+        if num_found > 0:
+            found_np = np.array(accumulated_roots, dtype=np.complex128)
+            d_found_real = cupy.array(found_np.real, dtype=cupy.float64)
+            d_found_imag = cupy.array(found_np.imag, dtype=cupy.float64)
+        else:
+            d_found_real = None
+            d_found_imag = None
+
+        for _ in range(options.num_of_generations):
+            _run_fitness(
+                d_src_real, d_src_imag, d_found_real, d_found_imag, num_found
+            )
+
+            if elite_size > 0 or crossover_size > 0 or mutation_size > 0:
+                sorted_indices = cupy.argsort(-d_ranks)
+                d_sorted_real = d_src_real[sorted_indices]
+                d_sorted_imag = d_src_imag[sorted_indices]
+
+            # 1. Elitism
+            if elite_size > 0:
+                d_dst_real[:idx_elite_end] = d_sorted_real[:elite_size]
+                d_dst_imag[:idx_elite_end] = d_sorted_imag[:elite_size]
+
+            # 2. Crossover: 2D Blend Crossover (BLX-alpha)
+            if crossover_size > 0:
+                parent_pool_size = max(
+                    1,
+                    min(data_size, int(data_size * options.selection_percentile)),
+                )
+                p1_indices = rng.randint(0, parent_pool_size, crossover_size)
+                p2_indices = rng.randint(0, parent_pool_size, crossover_size)
+
+                p1_real = d_sorted_real[p1_indices]
+                p1_imag = d_sorted_imag[p1_indices]
+                diff_real = d_sorted_real[p2_indices] - p1_real
+                diff_imag = d_sorted_imag[p2_indices] - p1_imag
+
+                alpha = options.blend_alpha
+                u_real = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
+                u_imag = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
+
+                d_dst_real[idx_elite_end:idx_cross_end] = p1_real + (
+                    u_real * diff_real
+                )
+                d_dst_imag[idx_elite_end:idx_cross_end] = p1_imag + (
+                    u_imag * diff_imag
+                )
+
+            # 3. Mutation: Multiplicative + small additive perturbation (escapes 0)
+            if mutation_size > 0:
+                mut_indices = rng.randint(0, data_size, mutation_size)
+                mut_real = d_sorted_real[mut_indices]
+                mut_imag = d_sorted_imag[mut_indices]
+
+                noise_real = rng.normal(
+                    0.0, options.mutation_strength, mutation_size
+                )
+                noise_imag = rng.normal(
+                    0.0, options.mutation_strength, mutation_size
+                )
+                add_real = rng.normal(0.0, additive_std, mutation_size)
+                add_imag = rng.normal(0.0, additive_std, mutation_size)
+
+                d_dst_real[idx_cross_end:idx_mut_end] = (
+                    mut_real * (1.0 + noise_real) + add_real
+                )
+                d_dst_imag[idx_cross_end:idx_mut_end] = (
+                    mut_imag * (1.0 + noise_imag) + add_imag
+                )
+
+            # 4. Random Injection
+            if random_size > 0:
+                d_dst_real[idx_mut_end:] = rng.uniform(
+                    min_r, max_r, random_size, dtype=cupy.float64
+                )
+                d_dst_imag[idx_mut_end:] = rng.uniform(
+                    min_r, max_r, random_size, dtype=cupy.float64
+                )
+
+            d_src_real, d_dst_real = d_dst_real, d_src_real
+            d_src_imag, d_dst_imag = d_dst_imag, d_src_imag
+
+        # Verify final population against untouched original polynomial
+        _run_fitness(d_src_real, d_src_imag, None, None, 0)
+
+        selected_indices = _select_cuda_final_indices(
+            d_ranks, data_size, num_coeffs, options
         )
-
-    for _ in range(options.num_of_generations):
-        _run_fitness(d_src_real, d_src_imag)
-
-        if elite_size > 0 or crossover_size > 0 or mutation_size > 0:
-            sorted_indices = cupy.argsort(-d_ranks)
-            d_sorted_real = d_src_real[sorted_indices]
-            d_sorted_imag = d_src_imag[sorted_indices]
-
-        # 1. Elitism
-        if elite_size > 0:
-            d_dst_real[:idx_elite_end] = d_sorted_real[:elite_size]
-            d_dst_imag[:idx_elite_end] = d_sorted_imag[:elite_size]
-
-        # 2. Crossover: 2D Blend Crossover (BLX-alpha)
-        if crossover_size > 0:
-            parent_pool_size = max(
-                1, min(data_size, int(data_size * options.selection_percentile))
+        if selected_indices.size == 0:
+            round_roots = np.array([], dtype=np.complex128)
+        else:
+            candidates_cpu = (
+                d_src_real[selected_indices].get()
+                + 1j * d_src_imag[selected_indices].get()
             )
-            p1_indices = rng.randint(0, parent_pool_size, crossover_size)
-            p2_indices = rng.randint(0, parent_pool_size, crossover_size)
-
-            p1_real = d_sorted_real[p1_indices]
-            p1_imag = d_sorted_imag[p1_indices]
-            diff_real = d_sorted_real[p2_indices] - p1_real
-            diff_imag = d_sorted_imag[p2_indices] - p1_imag
-
-            alpha = options.blend_alpha
-            u_real = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
-            u_imag = rng.uniform(-alpha, 1.0 + alpha, crossover_size)
-
-            d_dst_real[idx_elite_end:idx_cross_end] = p1_real + (
-                u_real * diff_real
-            )
-            d_dst_imag[idx_elite_end:idx_cross_end] = p1_imag + (
-                u_imag * diff_imag
+            ranks_cpu = d_ranks[selected_indices].get()
+            round_roots = _finalize_roots(
+                candidates_cpu,
+                ranks_cpu,
+                norm_coeffs,
+                norm_y,
+                options,
+                is_complex=True,
+                bound=bound,
             )
 
-        # 3. Mutation: Multiplicative + small additive perturbation (escapes 0)
-        if mutation_size > 0:
-            mut_indices = rng.randint(0, data_size, mutation_size)
-            mut_real = d_sorted_real[mut_indices]
-            mut_imag = d_sorted_imag[mut_indices]
+        if not use_deflation:
+            return round_roots
 
-            noise_real = rng.normal(
-                0.0, options.mutation_strength, mutation_size
+        new_roots = [
+            complex(r)
+            for r in round_roots
+            if all(
+                abs(complex(r) - prev) > cluster_tol
+                for prev in accumulated_roots
             )
-            noise_imag = rng.normal(
-                0.0, options.mutation_strength, mutation_size
-            )
-            add_real = rng.normal(0.0, additive_std, mutation_size)
-            add_imag = rng.normal(0.0, additive_std, mutation_size)
+        ]
+        if not new_roots:
+            break
+        accumulated_roots.extend(new_roots)
+        if len(accumulated_roots) >= degree:
+            break
 
-            d_dst_real[idx_cross_end:idx_mut_end] = (
-                mut_real * (1.0 + noise_real) + add_real
-            )
-            d_dst_imag[idx_cross_end:idx_mut_end] = (
-                mut_imag * (1.0 + noise_imag) + add_imag
-            )
-
-        # 4. Random Injection
-        if random_size > 0:
-            d_dst_real[idx_mut_end:] = rng.uniform(
-                min_r, max_r, random_size, dtype=cupy.float64
-            )
-            d_dst_imag[idx_mut_end:] = rng.uniform(
-                min_r, max_r, random_size, dtype=cupy.float64
-            )
-
-        d_src_real, d_dst_real = d_dst_real, d_src_real
-        d_src_imag, d_dst_imag = d_dst_imag, d_src_imag
-
-    _run_fitness(d_src_real, d_src_imag)
-
-    selected_indices = _select_cuda_final_indices(
-        d_ranks, data_size, num_coeffs, options
-    )
-    if selected_indices.size == 0:
-        return np.array([], dtype=np.complex128)
-
-    candidates_cpu = (
-        d_src_real[selected_indices].get()
-        + 1j * d_src_imag[selected_indices].get()
-    )
-    ranks_cpu = d_ranks[selected_indices].get()
-    return _finalize_roots(
-        candidates_cpu,
-        ranks_cpu,
+    return _finalize_deflated_roots(
+        accumulated_roots,
         norm_coeffs,
         norm_y,
-        options,
+        options.root_precision,
         is_complex=True,
-        bound=bound,
     )
