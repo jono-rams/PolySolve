@@ -74,9 +74,15 @@ class GA_Options:
         seed (Optional[int]): Optional non-negative integer seed for
                               reproducible genetic algorithm runs. When None
                               (default), fresh unseeded randomness is used.
-        polish (bool): Whether to apply local Newton-Raphson refinement after
-                       the genetic algorithm finishes. Set to False for
-                       pure-GA benchmarks. Default: True
+        polish (bool): Whether to apply local Aberth-Ehrlich / Newton
+                       refinement after the genetic algorithm finishes.
+                       Set to False for pure-GA benchmarks. Default: True
+        deflate (bool): When True and polish=False, enables iterative pure-GA
+                        rounds using implicit Maehly deflation
+                        (|P(x) - y| / prod(|x - r_j|)) without mutating
+                        coefficients. Silently treated as a no-op when
+                        polish=True (Aberth-Ehrlich already performs
+                        simultaneous implicit deflation). Default: False
     """
 
     num_of_generations: int = 25
@@ -91,6 +97,7 @@ class GA_Options:
     find_complex: bool = True
     seed: Optional[int] = None
     polish: bool = True
+    deflate: bool = False
 
     def __post_init__(self) -> None:
         """Validates all GA options after initialization."""
@@ -150,6 +157,7 @@ class GA_Options:
 
         _validate_bool("find_complex", self.find_complex)
         _validate_bool("polish", self.polish)
+        _validate_bool("deflate", self.deflate)
 
         if self.seed is not None:
             _validate_int("seed", self.seed, 0)
