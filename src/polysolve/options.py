@@ -65,11 +65,11 @@ class GA_Options:
                              0.0 = interpolation crossover (no expansion).
                              0.5 = 50% expansion beyond the parent range.
                              Default: 0.5
-        root_precision (int): The number of decimal places to round roots to
-                              when clustering. A smaller number (e.g., 3)
-                              groups roots more aggressively. A larger number
-                              (e.g., 7) is more precise but may return
-                              multiple near-identical roots. Default: 5
+        root_precision (int): Controls tolerance-based root clustering
+                              (10 ** (-root_precision)) and the normalized
+                              residual / backward-error acceptance threshold
+                              (10 ** (-(root_precision + 1))). Larger values
+                              demand tighter precision. Default: 5
         find_complex (bool): Whether to find complex roots as well. Default: True
         seed (Optional[int]): Optional non-negative integer seed for
                               reproducible genetic algorithm runs. When None

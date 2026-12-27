@@ -5,20 +5,20 @@
 [![PyPI version](https://img.shields.io/pypi/v/polysolve.svg)](https://pypi.org/project/polysolve/)
 [![PyPI pyversions](https://img.shields.io/pypi/pyversions/polysolve.svg)](https://pypi.org/project/polysolve/)
 
-A Python library for representing, manipulating, and solving polynomial equations. Features a high-performance, Numba-accelerated genetic algorithm for CPU, with an optional CUDA/GPU backend for massive-scale parallel solving.
+A Python library for representing, manipulating, and solving polynomial equations with machine-precision numerical stability. Combines a Numba-accelerated CPU / CUDA GPU genetic algorithm with **overflow-safe Aberth-Ehrlich refinement** (and optional **implicit Maehly deflation** for pure-GA runs) to achieve **100% root recall** verified up to degree 400 and outperform `numpy.roots` on ill-conditioned polynomials.
 
 ---
 
 ## Key Features
 
-* **Numerically Stable Solver**: Makes complex calculations **practical**. Leverage your GPU to power the robust genetic algorithm, solving high-degree polynomials accurately in a reasonable timeframe.
-* **Complex Number Support**: Fully supports complex coefficients and finding roots in the complex plane (e.g., $x^2 + 1 = 0 \to \pm i$).
-* **Numba Accelerated CPU Solver**: The default genetic algorithm is JIT-compiled with Numba for high-speed CPU performance, right out of the box.
-* **CUDA Accelerated**: Leverage NVIDIA GPUs for a massive performance boost when finding roots in large solution spaces.
-* **Create and Manipulate Polynomials**: Easily define polynomials of any degree using integer, float, or complex coefficients (`Function([2, -3, -5])`, `Function.from_coefficients(...)`, or `Function(largest_exponent=2)` + `set_coeffs(...)`), and perform arithmetic operations including `+`, `-`, `*`, unary negation (`-f`), integer powers (`f ** 2`), scalar shifts (`f + 5`), and direct evaluation (`f(5)`).
-* **Analytical Solvers**: Includes standard, exact solvers for simple cases (e.g., `quadratic_solve`).
-* **Simple API**: Designed to be intuitive and easy to integrate into any project, with full PEP 561 type hints (`py.typed`), `GAOptions` alias, and `polysolve.__version__`.
-* **Python 3.10–3.14 Support**: Tested across Python 3.10, 3.12, and 3.14 on CPU and CUDA CI environments.
+* **Numerically Stable Hybrid Solver**: Pairs global GA search (Numba CPU or CUDA GPU) with simultaneous **overflow-safe Aberth-Ehrlich refinement** using exact zero deflation and reciprocal evaluation $Q(w) = w^n P(1/w)$ for $|z| > 1$. Scale-invariant normalization handles extreme dynamic ranges (`1e-12..1e12`) without overflow or precision collapse.
+* **100% Real & Complex Root Recall**: Finds all real and complex roots across high-degree polynomials (verified through degree 400, Wilkinson-15, and Chebyshev $T_{40}$) with 1-to-1 real-line Newton/Gauss-Newton snapping and tolerance-based clustering.
+* **Opt-In Pure-GA Implicit Deflation**: Set `polish=False, deflate=True` to run iterative pure-GA rounds with **implicit Maehly deflation** ($|P(x) - y| / \prod |x - r_j|$) on CPU or CUDA without mutating polynomial coefficients.
+* **Complex Number Support**: Fully supports complex coefficients and finding roots in the complex plane—plus evaluating complex-coefficient polynomials along the real line via `get_real_roots()`.
+* **Numba Accelerated CPU & Optional CUDA GPU**: JIT-compiled with Numba out of the box, with cached CUDA raw kernels (dynamic shared memory + global fallback) delivering **6×–11× GPU speedup** at large population sizes.
+* **Create and Manipulate Polynomials**: Define polynomials in descending order (`Function([2, -3, -5])`, `Function.from_coefficients(...)`, or `Function(largest_exponent=2)` + `set_coeffs(...)`), with read-only `.coefficients`, descending `__str__`, reconstructible `__repr__`, `+`, `-`, `*`, unary negation (`-f`), integer powers (`f ** 2`), scalar shifts (`f + 5`), and direct evaluation (`f(5)`).
+* **Analytical Solvers**: Includes a cancellation-safe exact quadratic solver (`quadratic_solve`) using Vieta's formula.
+* **Modern Python API & Typing**: Full PEP 561 type hints (`py.typed`), `GAOptions` alias, `polysolve.__version__`, and Python 3.10–3.14 support.
 
 ---
 
@@ -103,21 +103,20 @@ print(f"Integral of f2: {igl}")
 #    This is exact and fast for degree-2 polynomials.
 roots_analytic = f1.quadratic_solve()
 print(f"Analytic roots: {sorted(roots_analytic)}")
-# > Analytic roots: [-1.0, 2.5]
+# > Analytic roots: [np.float64(-1.0), np.float64(2.5)]
 
-# 9. Find REAL roots with the genetic algorithm (Numba CPU)
-#    This is the default, JIT-compiled CPU solver.
+# 9. Find REAL roots with the hybrid solver (Numba CPU)
 ga_opts = GAOptions(num_of_generations=20)
 roots_ga = f1.get_real_roots(ga_opts, use_cuda=False)
 print(f"Approximate real roots: {roots_ga[:2]}")
-# > Approximate real roots: [-1.000..., 2.500...]
+# > Approximate real roots: [-1.   2.5]
 
 # 10. Find ALL roots (Real + Complex)
 #     Use get_roots() to search the complex plane.
 f_complex = Function([1, 0, 1])  # x^2 + 1
 roots_all = f_complex.get_roots(ga_opts)
 print(f"Approximate complex roots: {roots_all}")
-# > Approximate complex roots: [-1.00...j, 1.00...j]
+# > Approximate complex roots: [0.-1.j 0.+1.j]
 
 # If you installed a CUDA extra, you can run it on the GPU:
 # roots_ga_gpu = f1.get_real_roots(ga_opts, use_cuda=True)
@@ -172,7 +171,34 @@ ga_robust_search = GA_Options(
 roots = f1.get_roots(ga_robust_search)
 ```
 
-For a full breakdown of all parameters, including crossover_ratio, mutation_strength, and more, please see [the full GA_Options API Documentation](https://polysolve.jono-rams.work/docs/ga-options-api).
+For a full breakdown of all parameters, including `crossover_ratio`, `mutation_strength`, and more, please see [the full GA_Options API Documentation](https://polysolve.jono-rams.work/docs/ga-options-api).
+
+---
+
+## Benchmarks vs. `numpy.roots`
+
+Measured on **Windows 11 · Python 3.12 · NVIDIA GeForce RTX 4060 Ti** (`NumPy 2.5.3`, `Numba 0.67.0`, `CuPy 13.6.0`) using overflow-safe **Bini relative backward error** $\eta(z) = |P(z)| / \sum |c_k| |z|^{n-k}$ (lower is better):
+
+| Benchmark Case | `np.roots` Berr | PolySolve v1.0 Berr | Improvement | Recall |
+| :--- | ---: | ---: | ---: | :---: |
+| Real Coefficients (deg 100, 5× avg) | `4.50e-15` | `1.51e-16` | **~30× better** | 100% |
+| Complex Coefficients (deg 100, 5× avg) | `6.85e-15` | `1.75e-16` | **~39× better** | 100% |
+| Extreme Scaling (deg 400, 3× avg) | `1.58e-14` | `2.42e-16` | **~65× better** | 100% |
+| Wilkinson-15 (real roots) | `7.94e-17` | `2.14e-17` | **3.7× better** | 15/15 |
+| Chebyshev $T_{40}$ (deg 40) | `3.84e-13` | `2.20e-17` | **17,439× better** | 40/40 |
+| Tiny Leading $c_0=10^{-12}$ (deg 30) | `1.16e-10` | `9.22e-17` | **1.26×10⁶× better** | 30/30 |
+| Wide Scale $10^{-12}\text{..}10^{12}$ (deg 6) | `6.90e-09` | `2.92e-17` | **2.36×10⁸× better** | 6/6 |
+
+At large GA population sizes (`500,000`), CUDA delivers **6×–11× speedup** over PolySolve's Numba CPU backend. Note that `PolySolve_Technical_Paper.pdf` and `PolySolve_Complex_Technical_Paper.pdf` archive the earlier `v0.x` pure-GA formulations prior to the `v1.0.0` hybrid Aberth-Ehrlich solver.
+
+---
+
+## Upgrading from v0.9.x to v1.0.0
+
+* **Breaking:** Removed deprecated `GA_Options.min_range`, `GA_Options.max_range`, and `Function.differential()` (use `derivative()` instead).
+* **Breaking:** `Function.coefficients` is now a read-only array view so it cannot desync from the internal polynomial representation.
+* **Formatting:** `Function.__str__()` now prints in descending order matching the README and constructor (`2x^2 - 3x - 5`), and `repr()` is reconstructible (`Function(2, [2.0, -3.0, -5.0])`).
+* **New APIs:** `Function([2, -3, -5])`, `Function.from_coefficients(...)`, `GAOptions` alias, `polysolve.__version__`, `GA_Options.polish` (default `True`), `GA_Options.deflate` (default `False`), `f(x)`, `-f`, `+f`, `f ** n`, and scalar `+`/`-`.
 
 ---
 
