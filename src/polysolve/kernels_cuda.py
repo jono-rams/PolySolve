@@ -1,10 +1,15 @@
-# Attempt to import CuPy for CUDA acceleration.
-# If CuPy is not installed, the CUDA functionality will not be available.
+from typing import Any
+
+# Attempt to import CuPy for CUDA acceleration and verify a working CUDA device.
+# If CuPy is missing, driver initialization fails, or no GPU is available,
+# disable CUDA cleanly.
 try:
     import cupy
 
-    _CUPY_AVAILABLE: bool = True
-except ImportError:
+    _CUPY_AVAILABLE: bool = bool(cupy.cuda.is_available())
+    if not _CUPY_AVAILABLE:
+        cupy = None  # type: ignore[assignment]
+except Exception:
     cupy = None  # type: ignore[assignment]
     _CUPY_AVAILABLE = False
 
@@ -97,10 +102,6 @@ __device__ Complex c_mul(Complex a, Complex b) {
     };
 }
 
-__device__ double c_abs(Complex a) {
-    return sqrt(a.r * a.r + a.i * a.i);
-}
-
 extern "C" __global__ void fitness_kernel_complex(
     const double* __restrict__ coeffs_real, 
     const double* __restrict__ coeffs_imag,
@@ -154,10 +155,6 @@ __device__ Complex c_mul(Complex a, Complex b) {
     };
 }
 
-__device__ double c_abs(Complex a) {
-    return sqrt(a.r * a.r + a.i * a.i);
-}
-
 extern "C" __global__ void fitness_kernel_complex_shared(
     const double* __restrict__ coeffs_real, 
     const double* __restrict__ coeffs_imag,
@@ -203,3 +200,25 @@ extern "C" __global__ void fitness_kernel_complex_shared(
     }
 }
 """
+
+_CUDA_KERNEL_SOURCES: dict[str, str] = {
+    'fitness_kernel': _FITNESS_KERNEL_FLOAT,
+    'fitness_kernel_shared': _FITNESS_KERNEL_FLOAT_DYNAMIC,
+    'fitness_kernel_complex': _FITNESS_KERNEL_COMPLEX,
+    'fitness_kernel_complex_shared': _FITNESS_KERNEL_COMPLEX_DYNAMIC,
+}
+
+_CUDA_KERNEL_CACHE: dict[str, Any] = {}
+
+
+def _get_cuda_kernel(name: str) -> Any:
+    """Returns a cached CuPy RawKernel instance for the given kernel name."""
+    if name not in _CUDA_KERNEL_SOURCES:
+        raise ValueError(f"Unknown CUDA kernel name: {name!r}")
+    if cupy is None:
+        raise RuntimeError("CuPy is not available or no CUDA device was detected.")
+    kernel = _CUDA_KERNEL_CACHE.get(name)
+    if kernel is None:
+        kernel = cupy.RawKernel(_CUDA_KERNEL_SOURCES[name], name)
+        _CUDA_KERNEL_CACHE[name] = kernel
+    return kernel

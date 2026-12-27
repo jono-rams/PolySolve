@@ -74,3 +74,48 @@ def _calculate_ranks_complex_numba(solutions, coefficients, y_val, ranks):
                 ranks[idx] = 0.0
             else:
                 ranks[idx] = 1.0 / (modulus + 1e-15)
+
+
+@numba.jit(
+    nopython=True,
+    fastmath={'nsz', 'arcp', 'contract', 'afn', 'reassoc'},
+    parallel=True,
+    cache=True,
+)
+def _calculate_ranks_real_x_complex_coeffs_numba(solutions, coefficients, y_val, ranks):
+    """
+    Parallel fitness calculation for real candidate solutions against a
+    polynomial with complex coefficients on CPU.
+
+    Args:
+        solutions: 1D float64 array of real candidate x-values.
+        coefficients: 1D complex128 array of polynomial coefficients (descending power).
+        y_val: complex128 scalar target value.
+        ranks: Pre-allocated 1D float64 output array for inverse-residual fitness ranks.
+    """
+    num_coefficients = coefficients.shape[0]
+    data_size = solutions.shape[0]
+
+    for idx in numba.prange(data_size):
+        x_val = solutions[idx]
+
+        # Horner's method with complex coefficients evaluated at real x
+        ans = coefficients[0]
+        for i in range(1, num_coefficients):
+            ans = ans * x_val + coefficients[i]
+
+        ans -= y_val
+
+        if (
+            math.isinf(ans.real)
+            or math.isinf(ans.imag)
+            or math.isnan(ans.real)
+            or math.isnan(ans.imag)
+        ):
+            ranks[idx] = 0.0
+        else:
+            modulus = abs(ans)
+            if math.isinf(modulus) or math.isnan(modulus):
+                ranks[idx] = 0.0
+            else:
+                ranks[idx] = 1.0 / (modulus + 1e-15)
