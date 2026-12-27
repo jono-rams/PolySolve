@@ -15,9 +15,10 @@ A Python library for representing, manipulating, and solving polynomial equation
 * **Complex Number Support**: Fully supports complex coefficients and finding roots in the complex plane (e.g., $x^2 + 1 = 0 \to \pm i$).
 * **Numba Accelerated CPU Solver**: The default genetic algorithm is JIT-compiled with Numba for high-speed CPU performance, right out of the box.
 * **CUDA Accelerated**: Leverage NVIDIA GPUs for a massive performance boost when finding roots in large solution spaces.
-* **Create and Manipulate Polynomials**: Easily define polynomials of any degree using integer or float coefficients, and perform arithmetic operations like addition, subtraction, multiplication, and scaling.
+* **Create and Manipulate Polynomials**: Easily define polynomials of any degree using integer, float, or complex coefficients (`Function([2, -3, -5])`, `Function.from_coefficients(...)`, or `Function(largest_exponent=2)` + `set_coeffs(...)`), and perform arithmetic operations including `+`, `-`, `*`, unary negation (`-f`), integer powers (`f ** 2`), scalar shifts (`f + 5`), and direct evaluation (`f(5)`).
 * **Analytical Solvers**: Includes standard, exact solvers for simple cases (e.g., `quadratic_solve`).
-* **Simple API**: Designed to be intuitive and easy to integrate into any project.
+* **Simple API**: Designed to be intuitive and easy to integrate into any project, with full PEP 561 type hints (`py.typed`), `GAOptions` alias, and `polysolve.__version__`.
+* **Python 3.10–3.14 Support**: Tested across Python 3.10, 3.12, and 3.14 on CPU and CUDA CI environments.
 
 ---
 
@@ -45,59 +46,75 @@ pip install polysolve[cuda12]
 Here is a simple example of how to define a quadratic function, find its properties, and solve for its roots.
 
 ```python
-from polysolve import Function, GA_Options
+import polysolve
+from polysolve import Function, GA_Options, GAOptions  # GAOptions is an alias for GA_Options
+
+print(f"polysolve version: {polysolve.__version__}")
+# > polysolve version: 1.0.0
 
 # 1. Define the function f(x) = 2x^2 - 3x - 5
-#    Coefficients can be integers or floats.
-f1 = Function(largest_exponent=2)
-f1.set_coeffs([2, -3, -5])
+#    Coefficients are in descending power order and can be integers, floats, or complex numbers.
+f1 = Function([2, -3, -5])
+
+# Alternative ways to construct the same polynomial:
+f1_alt = Function.from_coefficients([2, -3, -5])
 f2 = Function(largest_exponent=2)
 f2.set_coeffs([3, -4, -5])
 
 print(f"Function f1: {f1}")
 # > Function f1: 2x^2 - 3x - 5
 
-# 2. Solve for y at a given x
+# 2. Solve for y at a given x (solve_y or calling the function directly)
 y_val = f1.solve_y(5)
 print(f"Value of f1 at x=5 is: {y_val}")
 # > Value of f1 at x=5 is: 30.0
+print(f"f1(5) = {f1(5)}")
+# > f1(5) = 30.0
 
-# 3. Get the derivative: 4x - 3
+# 3. Polynomial operators: unary negation, powers, and scalar arithmetic
+print(f"-f1: {-f1}")
+# > -f1: -2x^2 + 3x + 5
+print(f"f1 + 5: {f1 + 5}")
+# > f1 + 5: 2x^2 - 3x
+print(f"f1 ** 2: {f1 ** 2}")
+# > f1 ** 2: 4x^4 - 12x^3 - 11x^2 + 30x + 25
+
+# 4. Get the derivative: 4x - 3
 df1 = f1.derivative()
 print(f"Derivative of f1: {df1}")
 # > Derivative of f1: 4x - 3
 
-# 4. Get the 2nd derivative: 4
+# 5. Get the 2nd derivative: 4
 ddf1 = f1.nth_derivative(2)
 print(f"2nd Derivative of f1: {ddf1}")
-# > Derivative of f1: 4
+# > 2nd Derivative of f1: 4
 
-# 5. Find the integral: x^3 - 2x^2 - 5x + 0
+# 6. Find the integral: x^3 - 2x^2 - 5x
 igl = f2.integral()
 print(f"Integral of f2: {igl}")
-# > integral of f2: x^3 - 2x^2 - 5x + 0
+# > Integral of f2: x^3 - 2x^2 - 5x
 
-# 6. Find the integral with custom constant of integration: x^3 - 2x^2 - 5x + 2
+# 7. Find the integral with custom constant of integration: x^3 - 2x^2 - 5x + 2
 igl = f2.integral(constant_of_integration=2)
 print(f"Integral of f2: {igl}")
-# > integral of f2: x^3 - 2x^2 - 5x + 2
+# > Integral of f2: x^3 - 2x^2 - 5x + 2
 
-# 7. Find roots analytically using the quadratic formula
+# 8. Find roots analytically using the quadratic formula
 #    This is exact and fast for degree-2 polynomials.
 roots_analytic = f1.quadratic_solve()
 print(f"Analytic roots: {sorted(roots_analytic)}")
 # > Analytic roots: [-1.0, 2.5]
 
-# 8. Find REAL roots with the genetic algorithm (Numba CPU)
+# 9. Find REAL roots with the genetic algorithm (Numba CPU)
 #    This is the default, JIT-compiled CPU solver.
-ga_opts = GA_Options(num_of_generations=20)
+ga_opts = GAOptions(num_of_generations=20)
 roots_ga = f1.get_real_roots(ga_opts, use_cuda=False)
 print(f"Approximate real roots: {roots_ga[:2]}")
 # > Approximate real roots: [-1.000..., 2.500...]
 
-# 9. Find ALL roots (Real + Complex)
-#    Use get_roots() to search the complex plane.
-f_complex = Function(2, [1, 0, 1]) # x^2 + 1
+# 10. Find ALL roots (Real + Complex)
+#     Use get_roots() to search the complex plane.
+f_complex = Function([1, 0, 1])  # x^2 + 1
 roots_all = f_complex.get_roots(ga_opts)
 print(f"Approximate complex roots: {roots_all}")
 # > Approximate complex roots: [-1.00...j, 1.00...j]
@@ -105,14 +122,13 @@ print(f"Approximate complex roots: {roots_all}")
 # If you installed a CUDA extra, you can run it on the GPU:
 # roots_ga_gpu = f1.get_real_roots(ga_opts, use_cuda=True)
 # print(f"Approximate roots from GA (GPU): {roots_ga_gpu[:2]}")
-
 ```
 
 ---
 
 ## Tuning the Genetic Algorithm
 
-The `GA_Options` class gives you fine-grained control over the genetic algorithm's performance, letting you trade speed for accuracy.
+The `GA_Options` class (also exported as `GAOptions`) gives you fine-grained control over the genetic algorithm's performance, letting you trade speed for accuracy.
 
 The default options are balanced, but for very complex polynomials, you may want a more exhaustive search.
 
@@ -120,16 +136,16 @@ The default options are balanced, but for very complex polynomials, you may want
 from polysolve import GA_Options
 
 # Create a config for a deep search, optimized for finding
-# *all* real roots (even if they are far apart).
+# *all* roots (real and complex, even if they are far apart).
 ga_robust_search = GA_Options(
-    num_of_generations=50,  # Run for more generations
+    num_of_generations=50,  # Run for more generations (default: 25)
     data_size=500000,       # Use a larger population
 
     # --- Key Tuning Parameters for Multi-Root Finding ---
 
     # Widen the parent pool to 75% to keep more "niches"
     # (solution-clouds around different roots) alive.
-    selection_percentile=0.75, 
+    selection_percentile=0.75,
 
     # Increase the crossover blend factor to 0.75.
     # This allows new solutions to be created further
@@ -139,12 +155,17 @@ ga_robust_search = GA_Options(
     # Enable complex root finding (default is True)
     find_complex=True,
 
-    # Optional RNG seed for reproducible runs (default is None / unseeded)
-    seed=None
+    # Local Newton-Raphson refinement after the GA (default is True).
+    # Set to False for pure-GA benchmarking without polishing.
+    polish=True,
+
+    # Optional non-negative integer RNG seed for reproducible runs
+    # (default is None / unseeded).
+    seed=42,
 )
 
-# Pass the custom options to the solver
-roots = f1.get_real_roots(ga_robust_search)
+# Use get_roots() when find_complex=True (or get_real_roots() when find_complex=False)
+roots = f1.get_roots(ga_robust_search)
 ```
 
 For a full breakdown of all parameters, including crossover_ratio, mutation_strength, and more, please see [the full GA_Options API Documentation](https://polysolve.jono-rams.work/docs/ga-options-api).
@@ -153,7 +174,15 @@ For a full breakdown of all parameters, including crossover_ratio, mutation_stre
 
 ## Development & Testing Environment
 
-This project is automatically tested against a specific set of dependencies to ensure stability. Our Continuous Integration (CI) pipeline runs on an environment using **CUDA 12.5** on **Ubuntu 24.04**.
+This project supports **Python 3.10–3.14** and is automatically tested across **Python 3.10, 3.12, and 3.14** against a specific set of dependencies to ensure stability. Our Continuous Integration (CI) pipeline runs both a CPU-only check suite (`ruff`, `mypy`, and `pytest`) and GPU CUDA tests using **CUDA 12.5** on **Ubuntu 24.04**.
+
+To run the local verification checks:
+
+```bash
+ruff check src tests
+mypy src
+pytest
+```
 
 While the code may work on other configurations, all contributions must pass the automated tests in our reference environment. For detailed information on how to replicate the testing environment, please see our [**Contributing Guide**](CONTRIBUTING.md).
 
