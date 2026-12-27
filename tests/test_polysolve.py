@@ -1116,3 +1116,180 @@ def test_ill_conditioned_stability_beats_numpy() -> None:
     np_spread_err = _bini_backward_error(c_spread, np_spread)
     assert ps_spread_err < 1e-13
     assert ps_spread_err < np_spread_err
+
+
+# --- High-Degree get_real_roots & Pure-GA Implicit Maehly Deflation Tests ---
+
+
+def test_ga_options_deflate_default_and_validation() -> None:
+    """Tests GA_Options.deflate defaults to False and rejects non-bool values."""
+    assert GA_Options().deflate is False
+    assert GA_Options(deflate=True).deflate is True
+
+    for bad_val in (1, 0, "true", None):
+        with pytest.raises(ValueError, match="deflate must be a bool"):
+            GA_Options(deflate=bad_val)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "use_cuda",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(not _CUPY_AVAILABLE, reason="CUDA unavailable."),
+        ),
+    ],
+    ids=["cpu", "cuda"],
+)
+def test_high_degree_get_real_roots_full_recall(use_cuda: bool) -> None:
+    """Tests get_real_roots achieves 100% recall on Wilkinson-15, deg-12 real, and mixed high-degree."""
+    opts = GA_Options(
+        num_of_generations=15,
+        data_size=5000,
+        root_precision=10,
+        find_complex=False,
+        polish=True,
+        seed=42,
+    )
+
+    wilk_expected = np.arange(1.0, 16.0, dtype=np.float64)
+    wilk_poly = Function.from_coefficients(np.poly(wilk_expected))
+    wilk_roots = wilk_poly.get_real_roots(opts, use_cuda=use_cuda)
+    assert wilk_roots.dtype == np.float64
+    assert wilk_roots.size == 15
+    npt.assert_allclose(wilk_roots, wilk_expected, atol=1e-4)
+
+    deg12_expected = np.linspace(-5.0, 5.0, 12, dtype=np.float64)
+    deg12_poly = Function.from_coefficients(np.poly(deg12_expected))
+    deg12_roots = deg12_poly.get_real_roots(opts, use_cuda=use_cuda)
+    assert deg12_roots.dtype == np.float64
+    assert deg12_roots.size == 12
+    npt.assert_allclose(deg12_roots, deg12_expected, atol=1e-6)
+
+    # (x - 1)(x + 2)(x^20 + 1)
+    factor_real = Function.from_coefficients(np.poly([1.0, -2.0]))
+    factor_complex = np.zeros(21, dtype=np.float64)
+    factor_complex[0] = 1.0
+    factor_complex[-1] = 1.0
+    mixed_poly = factor_real * Function.from_coefficients(factor_complex)
+    mixed_roots = mixed_poly.get_real_roots(opts, use_cuda=use_cuda)
+    assert mixed_roots.dtype == np.float64
+    assert mixed_roots.size == 2
+    npt.assert_allclose(mixed_roots, np.array([-2.0, 1.0]), atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "use_cuda",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(not _CUPY_AVAILABLE, reason="CUDA unavailable."),
+        ),
+    ],
+    ids=["cpu", "cuda"],
+)
+def test_pure_ga_implicit_deflation_real_and_complex(use_cuda: bool) -> None:
+    """Tests opt-in deflate=True with polish=False recovers all roots via implicit Maehly deflation."""
+    real_expected = np.array([-2.0, 0.5, 3.0], dtype=np.float64)
+    real_poly = Function.from_coefficients(np.poly(real_expected))
+    real_opts = GA_Options(
+        num_of_generations=60,
+        data_size=50000,
+        root_precision=2,
+        mutation_strength=0.01,
+        selection_percentile=0.5,
+        find_complex=False,
+        polish=False,
+        deflate=True,
+        seed=42,
+    )
+    r1 = real_poly.get_real_roots(real_opts, use_cuda=use_cuda)
+    r2 = real_poly.get_real_roots(real_opts, use_cuda=use_cuda)
+    assert r1.dtype == np.float64
+    assert np.array_equal(r1, r2)
+    assert r1.size == 3
+    npt.assert_allclose(r1, real_expected, atol=1e-2)
+
+    # (x^2 + 1)(x - 2) -> -1j, 1j, 2+0j
+    complex_expected = np.sort(np.array([-1.0j, 1.0j, 2.0 + 0.0j], dtype=np.complex128))
+    complex_poly = Function.from_coefficients(np.poly(complex_expected))
+    complex_opts = GA_Options(
+        num_of_generations=80,
+        data_size=100000,
+        root_precision=2,
+        mutation_strength=0.01,
+        selection_percentile=0.5,
+        find_complex=True,
+        polish=False,
+        deflate=True,
+        seed=42,
+    )
+    c1 = complex_poly.get_roots(complex_opts, use_cuda=use_cuda)
+    c2 = complex_poly.get_roots(complex_opts, use_cuda=use_cuda)
+    assert c1.dtype == np.complex128
+    assert np.array_equal(c1, c2)
+    assert c1.size == 3
+    sort_key = lambda arr: arr[np.lexsort((arr.imag, np.round(arr.real, 3)))]
+    npt.assert_allclose(sort_key(c1), sort_key(complex_expected), atol=2e-2)
+
+
+def test_polish_and_deflate_together_is_silent_noop(quadratic_func: Function) -> None:
+    """Tests polish=True with deflate=True runs cleanly with no warnings."""
+    import warnings
+
+    opts = GA_Options(
+        num_of_generations=10,
+        data_size=1000,
+        root_precision=5,
+        polish=True,
+        deflate=True,
+        seed=42,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        roots = quadratic_func.get_roots(opts, use_cuda=False)
+    assert len(caught) == 0
+    assert roots.size == 2
+    npt.assert_allclose(roots, np.array([-1.0 + 0.0j, 2.5 + 0.0j]), atol=1e-6)
+
+
+def test_numba_deflated_kernels_pole_and_nan_guards() -> None:
+    """Tests deflated Numba kernels return 0.0 on pole exclusion, inf, and nan."""
+    from polysolve.kernels_cpu import (
+        _calculate_ranks_complex_deflated_numba,
+        _calculate_ranks_deflated_numba,
+        _calculate_ranks_real_x_complex_coeffs_deflated_numba,
+    )
+
+    real_coeffs = np.array([1.0, 0.0, -1.0], dtype=np.float64)
+    real_found = np.array([1.0], dtype=np.float64)
+    real_sols = np.array([1.0, 1.0 + 1e-9, np.inf, np.nan, -1.0], dtype=np.float64)
+    ranks = np.empty(real_sols.size, dtype=np.float64)
+    _calculate_ranks_deflated_numba(real_sols, real_coeffs, 0.0, real_found, 1e-6, ranks)
+    assert np.all(ranks[:4] == 0.0)
+    assert np.isclose(ranks[4], 1e15)
+
+    cplx_coeffs = np.array([1.0 + 0.0j, 0.0, 1.0 + 0.0j], dtype=np.complex128)
+    cplx_found = np.array([1.0j], dtype=np.complex128)
+    cplx_sols = np.array(
+        [1.0j, 1.0j + 1e-9, complex(np.inf, 0.0), complex(0.0, np.nan), -1.0j],
+        dtype=np.complex128,
+    )
+    c_ranks = np.empty(cplx_sols.size, dtype=np.float64)
+    _calculate_ranks_complex_deflated_numba(
+        cplx_sols, cplx_coeffs, 0.0j, cplx_found, 1e-6, c_ranks
+    )
+    assert np.all(c_ranks[:4] == 0.0)
+    assert np.isclose(c_ranks[4], 1e15)
+
+    rc_coeffs = np.array([1.0 + 0.0j, -2.0 - 1.0j, 2.0j], dtype=np.complex128)
+    rc_found = np.array([2.0], dtype=np.float64)
+    rc_sols = np.array([2.0, np.inf, np.nan, 0.0], dtype=np.float64)
+    rc_ranks = np.empty(rc_sols.size, dtype=np.float64)
+    _calculate_ranks_real_x_complex_coeffs_deflated_numba(
+        rc_sols, rc_coeffs, 0.0j, rc_found, 1e-6, rc_ranks
+    )
+    assert np.all(rc_ranks[:3] == 0.0)
+    assert np.isclose(rc_ranks[3], 1.0)

@@ -155,9 +155,13 @@ ga_robust_search = GA_Options(
     # Enable complex root finding (default is True)
     find_complex=True,
 
-    # Local Newton-Raphson refinement after the GA (default is True).
+    # Local Aberth-Ehrlich / Newton refinement after the GA (default is True).
     # Set to False for pure-GA benchmarking without polishing.
     polish=True,
+
+    # Opt-in implicit Maehly deflation for pure-GA mode (default is False).
+    # Only active when polish=False; silently treated as a no-op when polish=True.
+    deflate=False,
 
     # Optional non-negative integer RNG seed for reproducible runs
     # (default is None / unseeded).
