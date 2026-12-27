@@ -1,6 +1,6 @@
 # Contributing to polysolve
 
-First off, thank you for considering contributing! We welcome any contributions, from fixing a typo to implementing a new feature. You can see a list of everyone who has contributed in our [Contributors Hall of Fame](/.github/CONTRIBUTORS.md).
+First off, thank you for considering contributing! We welcome any contributions, from fixing a typo to implementing a new feature. You can see a list of everyone who has contributed in our [Contributors section](README.md#contributors).
 
 ## Table of Contents
 
@@ -14,12 +14,12 @@ First off, thank you for considering contributing! We welcome any contributions,
 ## Reporting Bugs
 
 If you find a bug, please open an issue on our GitHub issue tracker. Please include as many details as possible, such as your OS, Python version, steps to reproduce, and any error messages.  
-[Report a Bug](https://github.com/jono-rams/PolySolve/issues/new?assignees=&labels=bug&template=bug_report.md&title=)
+[Report a Bug](https://github.com/jono-rams/PolySolve/issues/new?labels=bug)
 
 ## Suggesting Enhancements
 
 If you have an idea for a new feature or an improvement, please open an issue to discuss it. This allows us to coordinate efforts and ensure the proposed change aligns with the project's goals.  
-[Suggest an Enhancement](https://github.com/jono-rams/PolySolve/issues/new?assignees=&labels=enhancement&template=feature_request.md&title=)
+[Suggest an Enhancement](https://github.com/jono-rams/PolySolve/issues/new?labels=enhancement)
 
 ## Setting Up the Development Environment
 
@@ -27,7 +27,7 @@ If you have an idea for a new feature or an improvement, please open an issue to
 
 2.  **Clone your fork** locally:
     ```bash
-    git clone git clone https://github.com/YourUsername/PolySolve.git
+    git clone https://github.com/YourUsername/PolySolve.git
     cd PolySolve
     ```
 
@@ -42,7 +42,7 @@ If you have an idea for a new feature or an improvement, please open an issue to
     .venv\Scripts\activate
     ```
 
-4.  **Install the project in editable mode with development dependencies.** This command installs `polysolve` itself, plus `pytest` for testing.
+4.  **Install the project in editable mode with development dependencies.** This command installs `polysolve` itself, plus `pytest`, `ruff`, `mypy`, `build`, and `twine`.
     ```bash
     pip install -e '.[dev]'
     ```
@@ -55,13 +55,15 @@ If you have an idea for a new feature or an improvement, please open an issue to
 
 ## Running Tests
 
-We use `pytest` for automated testing. After setting up the development environment, you can run the full test suite with a single command from the root of the repository:
+We use `pytest` for automated testing, `ruff` for linting, and `mypy` for static type checking. After setting up the development environment, run the full check suite from the root of the repository:
 
 ```bash
+ruff check src tests
+mypy src
 pytest
 ```
 
-This will automatically discover and run all tests located in the `tests/` directory. All tests should pass before you submit your changes.  
+`pytest` will automatically discover and run all tests located in the `tests/` directory. All checks and tests should pass before you submit your changes.  
 If you are adding a new feature or fixing a bug, please add a corresponding test case to ensure the code is working correctly and to prevent future regressions.
 
 ## Our CI Process & The Gitea Bridge
@@ -96,8 +98,10 @@ docker pull c1ph3rd3v/gitea-runner-cuda-node:12.5.1-ubuntu24.04
     ```
 2.  Make your changes to the code in the `src/` directory.
 3.  Add or update tests in the `tests/` directory to cover your changes.
-4.  Run the test suite to ensure everything passes:
+4.  Run the linter, type checker, and test suite to ensure everything passes:
     ```bash
+    ruff check src tests
+    mypy src
     pytest
     ```
 5.  Commit your changes with a clear and descriptive commit message.
